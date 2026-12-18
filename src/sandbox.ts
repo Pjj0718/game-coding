@@ -1,7 +1,7 @@
 import bridge from '../runtime/bridge.js?raw'
 import swipes from '../runtime/swipe.js?raw'
 import type { Gesture } from '../runtime/swipe'
-import { dataSchema, gameSizes, type AspectRatio } from '../shared/model'
+import { dataSchema, gameSizes, type AspectRatio, type Mutation, type Row } from '../shared/model'
 import type { Bundle } from './compiler'
 import { api, endpoint } from './http'
 
@@ -15,6 +15,7 @@ ${bridge}</script></body></html>`
 export type ReadSave = (collection: string) => Promise<unknown[]>
 type Options = {
   trial?: boolean
+  temporary?: boolean
   cover?: (svg?: string) => void
   readSave?: ReadSave
   ready: () => void
@@ -28,7 +29,26 @@ type Options = {
     connect: (focus: (v: boolean) => void) => void
   }
 }
+// 历史试玩只读一次当前项目的数据。旧版代码的增删改留在该预览内，退出即丢弃。
+function temporaryStore(id: string) {
+  let snapshot: Promise<Row[]> | undefined
+  return async ({ collection, op, id: rowId, body }: Mutation) => {
+    const rows = await (snapshot ??= api<Row[]>(endpoint(id) + '/records'))
+    if (op === 'add') {
+      if (rows.length >= 1000) throw Error('当前数据空间最多保存 1000 条记录')
+      rows.unshift({ id: crypto.randomUUID(), collection, body: body!, created: new Date().toISOString() })
+    } else if (op !== 'list') {
+      const i = rows.findIndex((r) => r.collection === collection && r.id === rowId)
+      if (i < 0) throw Error('记录已被移除，请刷新后重试')
+      if (op === 'remove') rows.splice(i, 1)
+      else rows[i].body = { ...rows[i].body, ...body }
+    }
+    return rows.filter((r) => r.collection === collection).map((r) => ({ ...r.body, id: r.id }))
+  }
+}
+
 export function mount(frame: HTMLIFrameElement, bundle: Bundle, id: string, opts: Options) {
+  const temporary = opts.temporary ? temporaryStore(id) : undefined
   const channel = new MessageChannel()
   const port = channel.port1
   let active = true,
@@ -66,6 +86,11 @@ export function mount(frame: HTMLIFrameElement, bundle: Bundle, id: string, opts
       try {
         if (++calls > 60) throw Error('数据请求过于频繁')
         const payload = dataSchema.parse(msg.payload)
+        if (temporary) {
+          const rows = await temporary(payload)
+          if (active) port.postMessage({ type: 'db-result', id: msg.id, rows })
+          return
+        }
         if (opts.game && !opts.game.active() && payload.op !== 'list') throw Error('游戏尚未切换完成')
         // 推荐流仅可读取当前玩家的存档。作品库封面不接入数据，取图操作永不写入。
         if (opts.cover) {
@@ -75,14 +100,17 @@ export function mount(frame: HTMLIFrameElement, bundle: Bundle, id: string, opts
         }
         if (opts.trial && payload.op !== 'list')
           throw Error('应用应在用户操作后写入数据，不能在启动时写入。')
-        const rows = opts.game
-          ? payload.op === 'list' && !ready && opts.readSave
+        const rows =
+          opts.trial && opts.readSave
             ? await opts.readSave(payload.collection)
-            : await api<unknown[]>('/api/games/' + id + '/data', {
-                revision: opts.game.revision,
-                request: payload,
-              })
-          : await api<unknown[]>(endpoint(id) + '/data', payload)
+            : opts.game
+              ? payload.op === 'list' && !ready && opts.readSave
+                ? await opts.readSave(payload.collection)
+                : await api<unknown[]>('/api/games/' + id + '/data', {
+                    revision: opts.game.revision,
+                    request: payload,
+                  })
+              : await api<unknown[]>(endpoint(id) + '/data', payload)
         // 保存返回时玩家可能已划走，仍需让这一款游戏的旧首帧失效。
         if (opts.game && payload.op !== 'list') opts.game.saved(payload.collection, rows)
         if (!active) return
@@ -118,13 +146,21 @@ export function mount(frame: HTMLIFrameElement, bundle: Bundle, id: string, opts
   }
 }
 
-export function probe(bundle: Bundle, id: string, signal: AbortSignal, ratio: AspectRatio | null) {
+export function probe(
+  bundle: Bundle,
+  id: string,
+  signal: AbortSignal,
+  ratio: AspectRatio | null,
+  background?: { readSave: ReadSave },
+) {
   return new Promise<void>((resolve, reject) => {
     signal.throwIfAborted()
     const frame = document.createElement('iframe')
     frame.title = '预检'
     const { width, height } = ratio ? gameSizes[ratio] : { width: 960, height: 700 }
-    frame.style.cssText = `position:fixed;inset:0 auto auto -3600px;border:0;width:${width}px;height:${height}px;pointer-events:none;opacity:0`
+    // 后台页面只展示待检游戏，保持在视口内，确保跨进程 iframe 在首帧就有正确尺寸。
+    frame.style.cssText = `position:fixed;top:0;left:0;border:0;width:${width}px;height:${height}px;pointer-events:none`
+    if (!background) frame.style.left = '-3600px'
     const done = (message?: string) => {
       signal.removeEventListener('abort', stop)
       dispose()
@@ -133,7 +169,12 @@ export function probe(bundle: Bundle, id: string, signal: AbortSignal, ratio: As
       else resolve()
     }
     const stop = () => done('已取消')
-    const dispose = mount(frame, bundle, id, { trial: true, ready: () => done(), error: done })
+    const dispose = mount(frame, bundle, id, {
+      trial: true,
+      readSave: background?.readSave,
+      ready: () => done(),
+      error: done,
+    })
     signal.addEventListener('abort', stop, { once: true })
     document.body.append(frame)
   })

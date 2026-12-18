@@ -9,6 +9,8 @@ RUN chmod -R u=rwX,go=rX server shared examples \
     && npm run build
 
 FROM node:24-bookworm-slim
+# Headless Chromium runs the same sandboxed start-up check after the editor disconnects.
+RUN apt-get update && apt-get install -y --no-install-recommends chromium && rm -rf /var/lib/apt/lists/*
 WORKDIR /app
 COPY --from=build /app/node_modules ./node_modules
 COPY --from=build /app/dist ./dist

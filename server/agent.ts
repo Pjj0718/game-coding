@@ -12,6 +12,7 @@ export { config }
 export { applyChanges } from './agent-tools'
 
 const builder = readFileSync('server/prompts/builder.md', 'utf8')
+const continuousBuilder = builder + '\n' + readFileSync('server/prompts/continuous.md', 'utf8')
 const matcher = readFileSync('server/prompts/skill-matcher.md', 'utf8')
 const schemas = await Promise.all(
   Object.entries({ ...selectionTools, ...tools }).map(async ([name, t]) => ({
@@ -23,16 +24,42 @@ const schemas = await Promise.all(
     },
   })),
 )
-// 卡住后先做一次小而具体的修改，改动或检查成功后恢复全部工具。
 const firstFileTools = { write_file: tools.write_file, ask_user: tools.ask_user }
+const editTools = { edit_file: tools.edit_file, ...firstFileTools }
+const planningTools = { update_plan: tools.update_plan, ...firstFileTools }
 const { list_files: _list, update_plan: _plan, apply_changes: _batch, ...repairTools } = tools
-const overhead = new Map<object, number>()
+// 先让模型决定提交还是补齐功能。每次写入后检查状态会失效，恢复常规编辑和预检。
+const afterPreview = {
+  finish: tools.finish,
+  edit_file: tools.edit_file,
+  write_file: tools.write_file,
+  ask_user: tools.ask_user,
+}
+const afterBuild = { ...afterPreview, run_preview: tools.run_preview }
+const { list_files: _directory, ...workingTools } = tools
+function availableTools(task: AgentTask, continuous: boolean, resuming: boolean, repeatedRead: boolean) {
+  const empty = !Object.keys(task.files).length
+  if (continuous) {
+    if (empty) return task.plan.length || task.strategy ? firstFileTools : planningTools
+    if (repeatedRead) return Object.keys(task.changes()).length ? afterPreview : editTools
+    if (Object.keys(task.changes()).length) {
+      if (task.check === 'previewed') return afterPreview
+      if (task.check === 'built') return afterBuild
+      if (task.strategy && task.check === 'unchecked') return afterBuild
+    }
+    return task.strategy ? repairTools : workingTools
+  }
+  return resuming && task.strategy ? (empty ? firstFileTools : repairTools) : tools
+}
+const overhead = new Map<string, Map<object, number>>()
 function fixedInput(system: string, available: object) {
-  let count = overhead.get(available)
+  let counts = overhead.get(system)
+  if (!counts) overhead.set(system, (counts = new Map()))
+  let count = counts.get(available)
   if (count === undefined) {
     const enabled = schemas.filter((s) => Object.hasOwn(available, s.function.name))
     count = inputTokens(system, '', enabled)
-    overhead.set(available, count)
+    counts.set(available, count)
   }
   return count
 }
@@ -55,8 +82,12 @@ type Segment = {
   check?: Check
   budgetCny?: number
   taskMs?: number
+  continuous?: boolean
 }
 class ProgressGuard {
+  constructor(private readonly continuous: boolean) {}
+
+  repeatedRead = false
   private seen = new Set<string>()
   private stalled = 0
   private previous = ''
@@ -65,6 +96,8 @@ class ProgressGuard {
   private sameError = 0
 
   async track(task: AgentTask, key: string, emit: Emit, progress = false, diagnostic = '') {
+    const reading = /^(list_files|search_code|read_file):/.test(key)
+    if (!reading || progress) this.repeatedRead = false
     if (progress) {
       this.seen.clear()
       this.stalled = 0
@@ -73,7 +106,7 @@ class ProgressGuard {
     } else {
       this.repeats = key === this.previous ? this.repeats + 1 : 1
       this.previous = key
-      const novelRead = /^(list_files|search_code|read_file):/.test(key) && !this.seen.has(key)
+      const novelRead = reading && !this.seen.has(key)
       this.stalled = novelRead ? 0 : this.stalled + 1
       if (novelRead) this.seen.add(key)
     }
@@ -83,6 +116,7 @@ class ProgressGuard {
     }
     const n = Math.max(this.stalled, this.repeats, diagnostic ? this.sameError : 0)
     if (n === config.stallThreshold || n >= config.stallThreshold * 2) {
+      if (reading && this.continuous) this.repeatedRead = true
       const empty = !Object.keys(task.files).length
       const cause =
         this.sameError >= config.stallThreshold && diagnostic
@@ -97,6 +131,17 @@ class ProgressGuard {
           ? '目录为空，直接用 write_file 创建简短可运行的 App.tsx。先落实核心玩法，后续分文件小步扩展。'
           : '依据已有文件和最近诊断，换一种方案。每次只修改一处，避免重复列目录、更新计划或整批重写。')
       if (n >= config.stallThreshold * 2) {
+        if (this.continuous) {
+          // 保留最新诊断与调整策略，清理本轮重复计数，下一轮直接使用修复工具。
+          this.seen.clear()
+          this.stalled = this.repeats = this.sameError = 0
+          this.previous = this.lastError = ''
+          await emit({
+            type: 'step',
+            text: cause + (empty ? '，自动转为创建入口文件' : '，自动转为小步修复'),
+          })
+          return
+        }
         const next = empty
           ? '尚未写入文件，继续时将优先创建入口文件。'
           : '已保留草稿，继续时将优先处理当前代码。'
@@ -149,13 +194,15 @@ export async function generate(
     (async () => {
       throw new ClientError('缺少浏览器预检连接。')
     })
-  const duration = options.taskMs ?? config.taskMs
-  const until = Date.now() + duration
-  const deadline = AbortSignal.timeout(duration)
-  const active = AbortSignal.any([signal, deadline])
-  const guard = new ProgressGuard()
-  const budget = options.budgetCny ?? config.budgetCny
+  const continuous = options.continuous ?? config.continuous
+  const duration = continuous ? undefined : (options.taskMs ?? config.taskMs)
+  const until = duration === undefined ? undefined : Date.now() + duration
+  const deadline = duration === undefined ? undefined : AbortSignal.timeout(duration)
+  const active = deadline ? AbortSignal.any([signal, deadline]) : signal
+  const guard = new ProgressGuard(continuous)
+  const budget = continuous ? undefined : (options.budgetCny ?? config.budgetCny)
   let spent = 0
+  let rounds = 0
   const timeout = () => new Pause('time', '本段运行时间已到，草稿已保留。')
   await step(
     input.resume ? '继续执行上次的草稿' : '读取项目上下文与 ' + Object.keys(task.files).length + ' 个文件',
@@ -166,19 +213,14 @@ export async function generate(
   try {
     while (true) {
       active.throwIfAborted()
-      if (Date.now() >= until) throw timeout()
+      if (until !== undefined && Date.now() >= until) throw timeout()
       const matching = task.canSelectSkills
-      const system = matching ? matcher : builder
-      const codingTools =
-        input.resume && task.strategy
-          ? Object.keys(task.files).length
-            ? repairTools
-            : firstFileTools
-          : tools
+      const system = matching ? matcher : continuous ? continuousBuilder : builder
+      const codingTools = availableTools(task, continuous, !!input.resume, guard.repeatedRead)
       const fixedTokens = fixedInput(system, matching ? selectionTools : codingTools)
       const ctx = task.prepare(fixedTokens)
       if (ctx.compacted) await step('自动压缩上下文 · ' + ctx.before + ' → ' + ctx.count + ' tokens')
-      const reserve = config.estimateCost(ctx.count, config.maxOutputTokens)
+      const reserve = budget === undefined ? 0 : config.estimateCost(ctx.count, config.maxOutputTokens)
       if (budget !== undefined && spent + reserve > budget)
         throw new Pause('budget', '剩余费用预算不足以覆盖下一次请求，草稿已保留。')
       active.throwIfAborted()
@@ -212,6 +254,7 @@ export async function generate(
               : '模型连接中断或超时，请检查网络后重试。',
           )
         }
+        if (part.type === 'reasoning-start') await emit({ type: 'progress', text: '正在思考…' })
         if (part.type === 'tool-input-delta') size += part.delta.length
         if (part.type === 'text-delta') size += part.text.length
         if (size - reported > progressChars) {
@@ -221,10 +264,11 @@ export async function generate(
         if (part.type === 'finish') {
           truncated = part.finishReason === 'length'
           const usage = part.totalUsage
-          spentThisRound = config.estimateCost(
-            usage.inputTokens ?? ctx.count,
-            usage.outputTokens ?? config.maxOutputTokens,
-          )
+          if (budget !== undefined)
+            spentThisRound = config.estimateCost(
+              usage.inputTokens ?? ctx.count,
+              usage.outputTokens ?? config.maxOutputTokens,
+            )
         }
         if (part.type === 'tool-call') {
           if (part.dynamic || part.invalid) invalid = true
@@ -235,6 +279,7 @@ export async function generate(
         }
       }
       spent += spentThisRound
+      if (continuous) await emit({ type: 'usage', rounds: ++rounds })
       if (matching) {
         // No additional model attempts for malformed selections, and no coding tools in this turn.
         const valid = !invalid && !calls.length && selection !== undefined
@@ -287,7 +332,7 @@ export async function generate(
     }
   } catch (err) {
     signal.throwIfAborted()
-    if (deadline.aborted) throw timeout()
+    if (deadline?.aborted) throw timeout()
     throw err
   }
 }

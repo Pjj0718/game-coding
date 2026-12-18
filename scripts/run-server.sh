@@ -5,9 +5,24 @@ base=/srv/game-coding
 export GAME_TAG="${GAME_TAG:-${PWD##*/}}"
 image="game-coding:$GAME_TAG"
 cert="$base/letsencrypt/live/game-coding"
+profile="$base/playwright-1.57.0-seccomp.json"
+profile_sha=cc3e61cabda6bbc1e53e54d27ba4d55a9d3be829b6dd1a596f4a7b31b1cc7849
 
 fail() { printf '%s\n' "$*" >&2; exit 1; }
 compose() { docker compose -p game-coding -f deploy/compose.yaml "$@"; }
+check_profile() { printf '%s  %s\n' "$profile_sha" "$1" | sha256sum -c -; }
+prepare_profile() {
+  if [[ ! -f "$profile" ]]; then
+    local tmp
+    tmp=$(mktemp "$base/.seccomp-XXXXXX")
+    curl --proto '=https' --fail --silent --show-error --max-time 60 --retry 2 \
+      https://raw.githubusercontent.com/microsoft/playwright/v1.57.0/utils/docker/seccomp_profile.json \
+      -o "$tmp"
+    check_profile "$tmp"
+    mv -T "$tmp" "$profile"
+  fi
+  check_profile "$profile"
+}
 
 case "${1:-}" in
   check|cert|up|renew|test-renew|stop|status|logs) ;;
@@ -20,6 +35,7 @@ docker compose version >/dev/null || fail '需要 Docker Compose 插件'
 case "$1" in
   check)
     uname -rm
+    prepare_profile
     docker version --format 'Docker Engine {{.Server.Version}}'
     compose config --quiet
     docker run --rm --network none node:24-bookworm-slim node --version
@@ -27,6 +43,11 @@ case "$1" in
     docker run --rm --network none nginx:stable nginx -v
     compose build app
     docker run --rm -i --network none "$image" node --import tsx --input-type=module < deploy/check-image.mjs
+    # Test without the production volume, network, or API credentials.
+    docker run --rm --init --network none --cap-drop ALL --cap-add SYS_CHROOT -e FORMA_CONTINUOUS=1 \
+      --security-opt no-new-privileges --security-opt "seccomp=$profile" \
+      --mount "type=bind,src=$PWD/tests,target=/app/tests,readonly" \
+      "$image" node --import tsx --test tests/preflight.test.ts
     ;;
   cert)
     [[ ${2:-} =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]] || fail '需要服务器的公网 IPv4 地址'
@@ -39,6 +60,7 @@ case "$1" in
       --preferred-profile shortlived --webroot -w /var/www/acme --ip-address "$2"
     ;;
   up)
+    check_profile "$profile"
     [[ -s "$cert/fullchain.pem" && -s "$cert/privkey.pem" ]] || fail '缺少 HTTPS 证书，请先运行 cert'
     docker image inspect "$image" >/dev/null || fail "请先运行 check 构建 $image"
     compose run --rm -T --no-deps proxy nginx -t

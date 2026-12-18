@@ -5,7 +5,7 @@ import { PGlite } from '@electric-sql/pglite'
 import { AgentTask } from '../server/agent-context'
 import { AgentSessions } from '../server/agent-sessions'
 import { Pause } from '../server/agent-tools'
-import { generate } from '../server/agent'
+import { config, generate } from '../server/agent'
 import { openStorage } from '../server/storage'
 import { skillChange, skillRefs } from '../shared/skills'
 import { finish, reply, write } from './fixture'
@@ -17,6 +17,8 @@ const project = {
   id: 'test',
   updated: '',
   versions: [],
+  versionHistory: [],
+  conversation: [],
   aspectRatio: '4:3' as const,
 }
 const pixel = { id: 'pixel-art', revision: 1 }
@@ -106,6 +108,10 @@ test('模型按条件发现多个自动 Skill，正文仅匹配后读取，手�
     },
     async (_url, opts) => {
       const body = JSON.parse(String(opts?.body))
+      assert.deepEqual(body.thinking, { type: 'enabled' })
+      assert.equal(body.reasoning_effort, 'high')
+      assert.equal(body.max_tokens, 60_000)
+      assert(!('temperature' in body))
       requests.push(body.messages[1].content)
       const names = body.tools.map((t: { function: { name: string } }) => t.function.name)
       if (requests.length === 1) {
@@ -144,7 +150,7 @@ test('模型按条件发现多个自动 Skill，正文仅匹配后读取，手�
   assert.equal(paused.skills?.length, 3)
   const resumed = sessions.take('p', project, paused.id).task
   resumed.observe('feedback', 'x,'.repeat(3500))
-  const compressed = resumed.prepare(16500)
+  const compressed = resumed.prepare(config.compactAt - 1500)
   assert(compressed.compacted)
   assert.deepEqual(JSON.parse(compressed.prompt).skills, second.skills)
   assert(!resumed.canSelectSkills)

@@ -9,26 +9,29 @@ function taskBudget() {
 }
 
 export class ModelConfig {
+  // 只有服务端环境变量能开启连续执行，运行规则与监听地址无关。
+  readonly continuous = process.env.FORMA_CONTINUOUS === '1'
   readonly id = process.env.DEEPSEEK_FLASH_MODEL?.trim() || 'deepseek-flash'
   readonly endpoint = (process.env.DEEPSEEK_BASE_URL || 'https://api.deepseek.com').replace(/\/+$/, '')
   private readonly key = process.env.DEEPSEEK_API_KEY?.trim()
   readonly enabled = !!this.key && process.env.FORMA_OFFLINE !== '1'
-  readonly temperature = 0.2
-  readonly maxOutputTokens = 8192
+  readonly maxOutputTokens = 60_000
   readonly timeoutMs = 120_000
   readonly maxRetries = 0
-  readonly thinking = 'disabled'
-  readonly maxInputTokens = 20_000
-  readonly compactAt = 18_000
+  // 思考模式不支持 temperature，明确指定强度，不依赖提供方的默认值。
+  readonly thinking = 'enabled'
+  readonly reasoningEffort = 'high'
+  readonly maxInputTokens = 100_000
+  readonly compactAt = 80_000
   readonly compactTarget = 7_000
   readonly toolResultTokens = 4_000
   // Allow for DSML tool instructions, role markers and provider formatting.
   readonly templateReserve = 640
   readonly stallThreshold = 3
-  readonly taskMs = 15 * 60_000
+  readonly taskMs = this.continuous ? undefined : 15 * 60_000
   readonly checkpointMs = 30 * 60_000
   readonly checkMs = 45_000
-  readonly budgetCny = taskBudget()
+  readonly budgetCny = this.continuous ? undefined : taskBudget()
   // Conservative peak, uncached CNY per million tokens. See .env.example.
   readonly inputRate = 2
   readonly outputRate = 8
@@ -38,13 +41,14 @@ export class ModelConfig {
   metadata() {
     return {
       model: this.id,
-      temperature: this.temperature,
       thinking: this.thinking,
+      reasoningEffort: this.reasoningEffort,
       maxOutputTokens: this.maxOutputTokens,
       maxInputTokens: this.maxInputTokens,
       compactAt: this.compactAt,
       compactTarget: this.compactTarget,
       toolResultTokens: this.toolResultTokens,
+      continuous: this.continuous,
       taskMs: this.taskMs,
       budgetCny: this.budgetCny,
       timeoutMs: this.timeoutMs,
@@ -61,11 +65,14 @@ export class ModelConfig {
       apiKey: this.key,
       includeUsage: true,
       fetch: transport,
-      transformRequestBody: (body) => ({ ...body, thinking: { type: this.thinking } }),
+      transformRequestBody: (body) => ({
+        ...body,
+        thinking: { type: this.thinking },
+        reasoning_effort: this.reasoningEffort,
+      }),
     })
     return {
       model: provider.chatModel(this.id),
-      temperature: this.temperature,
       maxOutputTokens: this.maxOutputTokens,
       maxRetries: this.maxRetries,
       abortSignal: AbortSignal.any([signal, AbortSignal.timeout(this.timeoutMs)]),

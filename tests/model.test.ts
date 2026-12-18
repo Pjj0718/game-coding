@@ -1,7 +1,7 @@
 import { reply, finish, write, code, type ScriptCall } from './fixture'
 import { AgentTask, tokens, inputTokens } from '../server/agent-context'
 import { Pause, tools } from '../server/agent-tools'
-import { config } from '../server/model-config'
+import { config, ModelConfig } from '../server/model-config'
 import type { AgentUpdate } from '../shared/model'
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
@@ -14,6 +14,8 @@ const p: Project = {
   id: 'local',
   updated: '',
   versions: [],
+  versionHistory: [],
+  conversation: [],
   aspectRatio: '16:9',
 }
 test('requires a prompt, validates tool outputs, preserves unchanged files', () => {
@@ -37,27 +39,47 @@ test('requires a prompt, validates tool outputs, preserves unchanged files', () 
 })
 test('DeepSeek config, streaming tool, no credentials in prompts', async () => {
   let step = 0
+  const meta = config.metadata()
+  assert.equal(meta.thinking, 'enabled')
+  assert.equal(meta.reasoningEffort, 'high')
+  assert.equal(meta.maxOutputTokens, 60_000)
+  assert(!('temperature' in meta))
+  const events: AgentUpdate[] = []
   const transport: typeof fetch = async (url, options) => {
     assert.equal(String(url), 'https://api.deepseek.com/chat/completions')
     const body = JSON.parse(String(options?.body))
-    assert.equal(body.max_tokens, 8192)
+    assert.equal(body.max_tokens, 60_000)
     assert.equal(body.model, 'deepseek-flash')
-    assert.equal(body.temperature, 0.2)
+    assert(!('temperature' in body))
     assert.equal(body.stream, true)
-    assert.deepEqual(body.thinking, { type: 'disabled' })
+    assert.deepEqual(body.thinking, { type: 'enabled' })
+    assert.equal(body.reasoning_effort, 'high')
+    assert.deepEqual(
+      body.messages.map((m: { role: string }) => m.role),
+      ['system', 'user'],
+    )
+    assert(!JSON.stringify(body).includes('fixture-only'))
     assert(!JSON.stringify(body).includes('DEEPSEEK_API_KEY'))
     assert.deepEqual(
       body.tools.map((t: { function: { name: string } }) => t.function.name),
       Object.keys(tools),
     )
-    assert(inputTokens(body.messages[0].content, body.messages[1].content, body.tools) <= 20_000)
-    return step++ ? reply(finish) : reply(write)
+    assert(inputTokens(body.messages[0].content, body.messages[1].content, body.tools) <= 100_000)
+    const tool = step++ ? reply(finish) : reply(write)
+    const chunk = {
+      choices: [{ index: 0, delta: { reasoning_content: 'fixture-only' }, finish_reason: null }],
+    }
+    return new Response('data: ' + JSON.stringify(chunk) + '\n\n' + (await tool.text()), {
+      headers: tool.headers,
+    })
   }
   const r = await generate(
     p,
     { revision: 0, prompt: '清单', local: false },
     new AbortController().signal,
-    async () => {},
+    async (e) => {
+      events.push(e)
+    },
     transport,
     {
       check: async (kind, files) => {
@@ -68,6 +90,8 @@ test('DeepSeek config, streaming tool, no credentials in prompts', async () => {
     },
   )
   assert.equal(r.title, '清单')
+  assert(events.some((e) => e.type === 'progress' && e.text === '正在思考…'))
+  assert(!JSON.stringify(events).includes('fixture-only'))
 })
 
 const input = { revision: 0, prompt: '添加列表', local: false }
@@ -81,23 +105,23 @@ test('input threshold is inclusive, hard ceiling is enforced, original code surv
   const make = () => new AgentTask({ ...p, files: { 'App.tsx': '123,'.repeat(5300) } }, input.prompt)
   const t = make()
   const baseline = t.prepare(0)
-  assert.equal(t.prepare(17_999 - baseline.count).compacted, false)
-  const result = t.prepare(18_000 - baseline.count)
-  assert.equal(result.before, 18_000)
+  assert.equal(t.prepare(79_999 - baseline.count).compacted, false)
+  const result = t.prepare(80_000 - baseline.count)
+  assert.equal(result.before, 80_000)
   assert(result.compacted)
   assert.equal(JSON.parse(result.prompt).request, input.prompt)
   assert.equal(JSON.parse(result.prompt).project.aspectRatio, '16:9')
   assert.deepEqual(JSON.parse(result.prompt).project.files, {})
   assert.equal(t.files['App.tsx'].length, 21200)
   assert.equal(t.prepare(0).compacted, false)
-  assert.throws(() => make().prepare(20_000), /超过输入预算/)
-  assert.equal(config.metadata().maxInputTokens, 20_000)
-  assert.equal(config.metadata().compactAt, 18_000)
+  assert.throws(() => make().prepare(100_000), /超过输入预算/)
+  assert.equal(config.metadata().maxInputTokens, 100_000)
+  assert.equal(config.metadata().compactAt, 80_000)
 })
 
 test('large source is paged, read back exactly and compressed repeatedly, all outgoing bodies fit', async () => {
   const app = 'export default function App(){return null}'
-  const source = '/*中文🧩/let x=123; \n'.repeat(2700)
+  const source = '/*中文🧩/let x=123; \n'.repeat(350) + '1,'.repeat(39000)
   const project = { ...p, files: { 'App.tsx': app, 'extra.ts': source } }
   const trace: AgentUpdate[] = []
   let merged = '',
@@ -108,7 +132,7 @@ test('large source is paged, read back exactly and compressed repeatedly, all ou
     const prompt = messages[1].content
     const count = inputTokens(messages[0].content, prompt, tools)
     maxCount = Math.max(maxCount, count)
-    assert(count <= 20_000)
+    assert(count <= 100_000)
     const ctx = JSON.parse(prompt)
     assert.equal(ctx.request, input.prompt)
     assert(ctx.compacted)
@@ -150,7 +174,7 @@ test('large source is paged, read back exactly and compressed repeatedly, all ou
     { check: ok },
   )
   assert(round > 6)
-  assert(maxCount <= 20_000)
+  assert(maxCount <= 100_000)
   assert.equal(merged, source)
   assert.equal(result.files['extra.ts'], source)
   assert.equal(project.files['App.tsx'], app)
@@ -224,7 +248,7 @@ test('stalls replan, then pause. An invalid path cannot change the project or pa
 
 test('压缩上下文保留完整的对话记录，模型能读取最近一次补充', () => {
   const task = new AgentTask(p, input.prompt)
-  const updates = Array.from({ length: 15 }, (_, i) => ({
+  const updates = Array.from({ length: 48 }, (_, i) => ({
     question: '',
     answer: String(i) + '修改'.repeat(1800),
   }))
@@ -258,6 +282,184 @@ test('输出被截断时明确提示拆分，不把模型未写完的内容当�
   )
   assert.equal(attempts, config.stallThreshold * 2)
   assert.deepEqual(task.files, {})
+})
+
+test('服务端显式开启后本地与公网执行规则相同，关闭时恢复默认限制，访客无法覆盖', () => {
+  const names = ['FORMA_CONTINUOUS', 'HOST', 'FORMA_TASK_BUDGET_CNY']
+  const previous = names.map((name) => process.env[name])
+  try {
+    process.env.FORMA_CONTINUOUS = '1'
+    process.env.FORMA_TASK_BUDGET_CNY = '1'
+    process.env.HOST = '127.0.0.1'
+    const local = new ModelConfig()
+    assert.equal(local.continuous, true)
+    assert.equal(local.budgetCny, undefined)
+    assert.equal(local.taskMs, undefined)
+    for (const host of ['0.0.0.0', '::', '192.168.1.1']) {
+      process.env.HOST = host
+      const hosted = new ModelConfig()
+      assert.deepEqual(hosted.metadata(), local.metadata())
+    }
+    process.env.HOST = '0.0.0.0'
+    delete process.env.FORMA_CONTINUOUS
+    const standard = new ModelConfig()
+    assert.equal(standard.continuous, false)
+    assert.equal(standard.budgetCny, 1)
+    assert.equal(standard.taskMs, 15 * 60_000)
+    assert.equal('continuous' in generateSchema.parse({ ...input, continuous: true }), false)
+  } finally {
+    names.forEach((name, i) => {
+      if (previous[i] === undefined) delete process.env[name]
+      else process.env[name] = previous[i]
+    })
+  }
+})
+
+test('连续运行超过原预算、截止时间和重复阈值后仍能修复、预检并完成', async () => {
+  let round = 0
+  const events: AgentUpdate[] = []
+  const result = await generate(
+    p,
+    input,
+    controller().signal,
+    async (e) => {
+      events.push(e)
+    },
+    async (_url, init) => {
+      round++
+      const sent = JSON.parse(String(init?.body))
+      assert.equal(sent.max_tokens, 60_000)
+      const names = sent.tools.map((t: { function: { name: string } }) => t.function.name)
+      if (round > 3 && round <= 11) assert.deepEqual(names, ['write_file', 'ask_user'])
+      else if (round <= 3) assert.deepEqual(names, ['update_plan', 'write_file', 'ask_user'])
+      else assert(names.includes('finish') && names.includes('run_preview'))
+      if (round === 12) return reply(finish)
+      if (round === 11) return reply(write)
+      assert(round < 11)
+      const sample = await reply(['write_file', { path: 'App.tsx' }]).text()
+      return new Response(
+        sample
+          .replace('"prompt_tokens":3000', '"prompt_tokens":20000')
+          .replace('"completion_tokens":100', '"completion_tokens":60000')
+          .replace('"total_tokens":3100', '"total_tokens":80000'),
+        { headers: { 'content-type': 'text/event-stream' } },
+      )
+    },
+    { continuous: true, budgetCny: 1, taskMs: 0, check: ok },
+  )
+  assert.equal(result.files['App.tsx'], code)
+  assert.equal(round, 12)
+  assert(events.some((e) => e.type === 'step' && e.text.includes('自动转为创建入口文件')))
+  const usage = events.filter((e) => e.type === 'usage')
+  assert.equal(usage.length, 12)
+  assert.equal(usage[11].rounds, 12)
+  assert(!('estimatedCny' in usage[9]))
+})
+
+test('连续读取同一片段会合并上下文并切到修改工具，不限制正常的后续修改', async () => {
+  const project = { ...p, files: { 'App.tsx': code } }
+  let rounds = 0
+  const result = await generate(
+    project,
+    input,
+    controller().signal,
+    noop,
+    async (_url, init) => {
+      const body = JSON.parse(String(init?.body))
+      const ctx = JSON.parse(body.messages[1].content)
+      const names = body.tools.map((t: { function: { name: string } }) => t.function.name)
+      const reads = ctx.observations.filter((o: { tool: string }) => o.tool === 'read_file')
+      assert(reads.length <= 1)
+      if (++rounds <= config.stallThreshold) return reply(['read_file', { path: 'App.tsx' }])
+      if (rounds === config.stallThreshold + 1) {
+        assert(!names.includes('read_file'))
+        assert(!names.includes('search_code'))
+        assert(names.includes('ask_user') && names.includes('edit_file'))
+        return reply(['edit_file', { path: 'App.tsx', before: '测试', after: '完成' }])
+      }
+      assert(names.includes('read_file'))
+      return reply(finish)
+    },
+    { continuous: true, check: ok },
+  )
+  assert.match(result.files['App.tsx'], /完成/)
+  assert.equal(rounds, config.stallThreshold + 2)
+})
+
+test('连续运行在预览通过后停止反复读文件，继续修改会重新预检', async () => {
+  const timeline: ScriptCall[] = [
+    ['update_plan', { steps: ['完成主要玩法', '增加技能'] }],
+    write,
+    ['run_build', {}],
+    ['run_preview', {}],
+    ['edit_file', { path: 'App.tsx', before: '测试', after: '技能' }],
+    finish,
+  ]
+  const checks: string[] = []
+  const r = await generate(
+    p,
+    input,
+    controller().signal,
+    noop,
+    async (_url, init) => {
+      const sent = JSON.parse(String(init?.body))
+      const state = JSON.parse(sent.messages[1].content)
+      const names = sent.tools.map((t: { function: { name: string } }) => t.function.name)
+      const next = timeline.shift()!
+      assert(names.includes(next[0]))
+      if (state.check === 'built' || state.check === 'previewed') {
+        assert(
+          !names.includes('list_files') && !names.includes('read_file') && !names.includes('run_build'),
+        )
+        assert.equal(names.includes('run_preview'), state.check === 'built')
+        assert(names.includes('finish'))
+      }
+      if (next === finish) assert(names.includes('read_file') && state.check === 'unchecked')
+      return reply(next)
+    },
+    {
+      continuous: true,
+      check: async (kind, files) => {
+        checks.push(kind + ':' + (files['App.tsx'].includes('技能') ? 'new' : 'original'))
+        return undefined
+      },
+    },
+  )
+  assert.match(r.files['App.tsx'], /技能/)
+  assert.deepEqual(checks, ['build:original', 'preview:original', 'preview:new'])
+})
+
+test('连续运行仍允许手动停止和模型主动提问', async () => {
+  const stop = controller()
+  let calls = 0
+  await assert.rejects(
+    generate(
+      p,
+      input,
+      stop.signal,
+      async (e) => {
+        if (e.type === 'usage' && e.rounds === 8) stop.abort()
+      },
+      async () => {
+        calls++
+        return reply()
+      },
+      { continuous: true },
+    ),
+    { name: 'AbortError' },
+  )
+  assert.equal(calls, 8)
+  await assert.rejects(
+    generate(
+      p,
+      input,
+      controller().signal,
+      noop,
+      async () => reply(['ask_user', { question: '需要几关？' }]),
+      { continuous: true },
+    ),
+    (e) => e instanceof Pause && e.reason === 'ask',
+  )
 })
 
 test('time, cancellation and configurable CNY budget stop before the next request', async () => {

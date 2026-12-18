@@ -10,9 +10,11 @@ import {
   Download,
   Eye,
   History,
+  LoaderCircle,
   Maximize2,
   Minimize2,
   Monitor,
+  PauseCircle,
   Rocket,
   RefreshCw,
   Smartphone,
@@ -23,7 +25,7 @@ import {
 import { useStudio, useView } from './useStudio'
 import { Chat } from './Chat'
 import Modal from './Modal'
-import { CodePanel, DataPanel, Loading, Preview } from './panels'
+import { CodePanel, DataPanel, HistoryPreview, Loading, Preview } from './panels'
 import './style.css'
 import Home from './Home'
 
@@ -94,7 +96,7 @@ function StudioApp() {
           className="wordmark"
           aria-label="返回首页"
           title="返回首页"
-          disabled={s.busy}
+          disabled={s.navigationLocked}
           onClick={s.home}
         >
           <img src="/game.svg" alt="" />
@@ -104,22 +106,37 @@ function StudioApp() {
         <button
           className="project-name"
           title="切换和管理项目"
-          disabled={s.busy}
+          disabled={s.navigationLocked}
           onClick={() => bits({ modal: 'projects' })}
         >
           <span>{p.name}</span>
           <ChevronDown />
         </button>
         <span className="saved">
-          {s.dirty ? (
+          {s.job?.runId ? (
+            <>
+              <LoaderCircle className="spin" />
+              AI 执行中
+            </>
+          ) : s.dirty ? (
             <>
               <i />
               未保存
             </>
+          ) : p.paused ? (
+            <>
+              <PauseCircle />
+              {p.paused.reason === 'ask' ? '等待补充' : 'AI 已暂停'}
+            </>
+          ) : s.interrupted ? (
+            <>
+              <CircleAlert />
+              任务未完成
+            </>
           ) : (
             <>
               <CloudCheck />
-              已保存
+              {p.revision ? 'v' + p.revision + ' · 已保存' : '已保存'}
             </>
           )}
         </span>
@@ -247,82 +264,116 @@ function StudioApp() {
               </button>
             )}
           </div>
-          <div
-            className={
-              'preview ' +
-              (p.aspectRatio && s.bundle ? 'framed ' : '') +
-              (phone && !mobile ? 'phone ' : '') +
-              (tab !== 'preview' || showChatOnly ? 'hidden' : '')
-            }
-            style={
-              p.aspectRatio ? ({ '--ratio': ratioValue(p.aspectRatio) } as React.CSSProperties) : undefined
-            }
-          >
-            {s.bundle && (
-              <Preview
-                key={p.id + '-' + p.revision + '-' + s.reload}
-                bundle={s.bundle}
-                id={p.id}
-                ready={s.onReady}
-                fail={s.fail}
-                onData={s.data}
-              />
-            )}
-            {s.failure ? (
-              <div className="overlay">
-                <CircleAlert />
-                <b>预览没有正常运行</b>
-                <pre>{s.failure}</pre>
-                <button
-                  className="outline"
-                  onClick={() => {
-                    s.setPrompt('修复这个运行错误，保留其他功能。\n' + s.failure)
-                    focusChat()
-                  }}
-                >
-                  让 game coding 修复
+          <div className={'preview-area' + (tab !== 'preview' || showChatOnly ? ' hidden' : '')}>
+            {s.previewRevision && (
+              <div className="history-preview">
+                <span>
+                  <History />
+                  正在预览 v{s.previewRevision}
+                </span>
+                <small>试玩数据不会保存</small>
+                <button className="outline small" onClick={() => s.previewVersion(p.revision)}>
+                  返回最新版 v{p.revision}
                 </button>
               </div>
-            ) : !p.revision ? (
-              <div className="empty preview-empty">
-                <div className="empty-icon">
-                  <Gamepad2 />
-                </div>
-                <h2>
-                  {s.job ? '正在构建游戏' : s.dirty ? '准备预览' : p.paused ? '任务已暂停' : '游戏预览'}
-                </h2>
-                <p role="status">
-                  {s.job
-                    ? s.job.progress || s.job.steps.at(-1)
-                    : s.dirty
-                      ? '保存代码后即可在这里试玩。'
-                      : p.paused
-                        ? '请在对话中继续任务，检查通过后即可预览。'
-                        : '描述玩法，或切换到代码开始编写。'}
-                </p>
-                {!s.job && (
-                  <button className="outline" onClick={s.dirty ? () => bits({ tab: 'code' }) : focusChat}>
-                    {s.dirty ? (
-                      <>
-                        <CodeXml />
-                        返回代码
-                      </>
-                    ) : (
-                      <>
-                        <Sparkles />
-                        {p.paused ? '回到对话' : '描述游戏'}
-                      </>
-                    )}
-                  </button>
-                )}
-              </div>
-            ) : (
-              !s.ready && (
-                <div className="overlay">
-                  <Loading text="正在准备预览" />
-                </div>
-              )
             )}
+            <div
+              className={
+                'preview ' +
+                (p.aspectRatio && (s.bundle || s.previewRevision) ? 'framed ' : '') +
+                (phone && !mobile ? 'phone ' : '')
+              }
+              style={
+                p.aspectRatio
+                  ? ({ '--ratio': ratioValue(p.aspectRatio) } as React.CSSProperties)
+                  : undefined
+              }
+            >
+              {s.previewRevision ? (
+                <HistoryPreview
+                  key={p.id + '-' + s.previewRevision + '-' + s.reload}
+                  id={p.id}
+                  revision={s.previewRevision}
+                />
+              ) : (
+                <>
+                  {s.bundle && (
+                    <Preview
+                      key={p.id + '-' + p.revision + '-' + s.reload}
+                      bundle={s.bundle}
+                      id={p.id}
+                      ready={s.onReady}
+                      fail={s.fail}
+                      onData={s.data}
+                    />
+                  )}
+                  {s.failure ? (
+                    <div className="overlay">
+                      <CircleAlert />
+                      <b>预览没有正常运行</b>
+                      <pre>{s.failure}</pre>
+                      <button
+                        className="outline"
+                        onClick={() => {
+                          s.setPrompt('修复这个运行错误，保留其他功能。\n' + s.failure)
+                          focusChat()
+                        }}
+                      >
+                        让 game coding 修复
+                      </button>
+                    </div>
+                  ) : !p.revision ? (
+                    <div className="empty preview-empty">
+                      <div className="empty-icon">
+                        <Gamepad2 />
+                      </div>
+                      <h2>
+                        {s.job
+                          ? '正在构建游戏'
+                          : s.dirty
+                            ? '准备预览'
+                            : p.paused
+                              ? '任务已暂停'
+                              : '游戏预览'}
+                      </h2>
+                      <p role="status">
+                        {s.job
+                          ? s.job.progress
+                          : s.dirty
+                            ? '保存代码后即可在这里试玩。'
+                            : p.paused
+                              ? '请在对话中继续任务，检查通过后即可预览。'
+                              : '描述玩法，或切换到代码开始编写。'}
+                      </p>
+                      {!s.job && (
+                        <button
+                          className="outline"
+                          onClick={s.dirty ? () => bits({ tab: 'code' }) : focusChat}
+                        >
+                          {s.dirty ? (
+                            <>
+                              <CodeXml />
+                              返回代码
+                            </>
+                          ) : (
+                            <>
+                              <Sparkles />
+                              {p.paused ? '回到对话' : '描述游戏'}
+                            </>
+                          )}
+                        </button>
+                      )}
+                    </div>
+                  ) : (
+                    !s.ready && (
+                      <div className="overlay">
+                        <Loading text="正在准备预览" />
+                      </div>
+                    )
+                  )}
+                </>
+              )}
+            </div>
           </div>
           {tab === 'data' && <DataPanel key={p.id} id={p.id} epoch={s.dataEpoch} store={boot.store} />}
           <CodePanel

@@ -8,6 +8,8 @@ import { config, generate } from './agent'
 import { AgentTask } from './agent-context'
 import { Pause } from './agent-tools'
 import { AgentSessions } from './agent-sessions'
+import { AgentRun } from './agent-run'
+import { PreviewUnavailable, projectCheck } from './agent-check'
 import { ClientError, type Storage } from './storage'
 import { skillChange, skillId } from '../shared/skills'
 import {
@@ -19,18 +21,23 @@ import {
   generateSchema,
   template,
   title,
-  type EventData,
+  type AgentCheck,
   type ProjectRef,
 } from '../shared/model'
 
-export function api(db: Storage, transport?: typeof fetch) {
+export function api(db: Storage, transport?: typeof fetch, createCheck = projectCheck) {
   const app = new Hono<{
     Variables: { owner: string; project: ProjectRef; scope: string }
   }>()
   const sessions = new AgentSessions()
   const enabled = config.enabled || !!transport
   const recent = new Map<string, number[]>()
-  const running = new Map<string, string>()
+  const running = new Map<string, AgentRun>()
+  const creating = new Map<string, Promise<ProjectRef>>()
+  function current(owner: string, id: string) {
+    const run = running.get(owner)
+    return run?.projectId === id ? run : undefined
+  }
   function rate(key: string, n: number) {
     const now = Date.now()
     for (const [k, l] of recent) if (l.at(-1)! < now - 60000) recent.delete(k)
@@ -75,9 +82,18 @@ export function api(db: Storage, transport?: typeof fetch) {
   })
   app.get('/api/boot', async (c) => {
     const owner = c.get('owner')
+    const active = running.get(owner)
     const projects = await db.list(owner)
     const player = await db.games.player(owner)
-    return c.json({ projects, player, model: enabled ? config.id : null, store: db.kind })
+    return c.json({
+      projects,
+      runningProjectId: active?.state.id ? active.projectId : undefined,
+      player,
+      model: enabled ? config.id : null,
+      reasoningEffort: enabled ? config.reasoningEffort : undefined,
+      store: db.kind,
+      continuous: enabled && config.continuous,
+    })
   })
   app.get('/api/games', async (c) =>
     c.json(await db.games.feed((await db.games.player(c.get('owner'))).id)),
@@ -131,11 +147,39 @@ export function api(db: Storage, transport?: typeof fetch) {
   })
   app.post('/api/projects', async (c) => {
     const owner = c.get('owner')
-    if ((await db.list(owner)).length >= 40) throw new ClientError('最多保存 40 个项目，请先移除旧项目。')
     const input = z
-      .object({ template, aspectRatio: aspectRatioSchema.optional() })
+      .object({
+        template,
+        aspectRatio: aspectRatioSchema.optional(),
+        draftIds: z.array(z.string().uuid()).max(40).default([]),
+      })
       .parse(await c.req.json())
-    return c.json(await db.create(owner, input.template, input.aspectRatio))
+    const openOrCreate = async () => {
+      if (input.template === 'blank') {
+        const empty = (await db.emptyProjects(owner)).find(
+          (p) =>
+            !input.draftIds.includes(p.id) &&
+            !current(owner, p.id) &&
+            !sessions.view(owner + ':' + p.id, p),
+        )
+        if (empty) {
+          if (input.aspectRatio && input.aspectRatio !== empty.aspectRatio)
+            return db.setRatio(empty, input.aspectRatio)
+          return empty
+        }
+      }
+      if ((await db.list(owner)).length >= 40) throw new ClientError('最多保存 40 个项目，请先移除旧项目。')
+      return db.create(owner, input.template, input.aspectRatio)
+    }
+    // 同一访客快速连点或多标签页并发新建时，后一个请求要能看到前一个请求刚创建的空白项目。
+    const previous = creating.get(owner)
+    const result = previous ? previous.then(openOrCreate, openOrCreate) : openOrCreate()
+    creating.set(owner, result)
+    try {
+      return c.json(await result)
+    } finally {
+      if (creating.get(owner) === result) creating.delete(owner)
+    }
   })
   app.use('/api/projects/:id/*', async (c, next) => {
     c.set('project', await db.find(c.get('owner'), c.req.param('id')))
@@ -151,8 +195,7 @@ export function api(db: Storage, transport?: typeof fetch) {
         previous: aspectRatioSchema.nullable(),
       })
       .parse(await c.req.json())
-    if (running.get(c.get('owner')) === p.id)
-      throw new ClientError('正在生成游戏，暂时无法更改画面比例。', 409)
+    if (current(c.get('owner'), p.id)) throw new ClientError('正在生成游戏，暂时无法更改画面比例。', 409)
     if (input.revision !== p.revision || input.previous !== p.aspectRatio)
       throw new ClientError('项目已经在别处更新，请刷新后继续。', 409)
     return c.json(await db.setRatio(p, input.aspectRatio))
@@ -171,12 +214,36 @@ export function api(db: Storage, transport?: typeof fetch) {
     return c.json({ ok: true })
   })
   app.get('/api/projects/:id/view', async (c) => {
+    const run = current(c.get('owner'), c.get('project').id)
     const p = await db.detail(c.get('project'))
-    return c.json({ ...p, paused: sessions.view(c.get('scope'), p) })
+    return c.json({
+      ...p,
+      paused: sessions.view(c.get('scope'), p),
+      active: run?.state.id ? run.state : undefined,
+    })
+  })
+  app.get('/api/projects/:id/events/:runId', (c) => {
+    const run = current(c.get('owner'), c.get('project').id)
+    c.header('X-Accel-Buffering', 'no')
+    if (!run || run.state.id !== c.req.param('runId')) {
+      // 查询项目和重连之间可能刚好保存或暂停。客户端重新读取项目即可。
+      return streamSSE(c, (stream) => stream.writeSSE({ data: JSON.stringify({ type: 'sync' }) }))
+    }
+    return streamSSE(c, (stream) => run.watch(stream, c.req.raw.signal))
+  })
+  app.post('/api/projects/:id/stop', async (c) => {
+    const { id } = z.object({ id: z.string().uuid() }).parse(await c.req.json())
+    const run = current(c.get('owner'), c.get('project').id)
+    if (run?.state.id === id) {
+      if (run.saving) throw new ClientError('版本正在保存，请稍候。', 409)
+      run.stop()
+    }
+    return c.json({ ok: true })
   })
   app.post('/api/projects/:id/check', async (c) => {
     const { id, error } = checkResultSchema.parse(await c.req.json())
     sessions.report(c.get('scope'), id, error)
+    current(c.get('owner'), c.get('project').id)?.checked(id)
     return c.json({ ok: true })
   })
   app.post('/api/projects/:id/discard', async (c) => {
@@ -189,6 +256,8 @@ export function api(db: Storage, transport?: typeof fetch) {
     return c.json({ ok: true })
   })
   app.post('/api/projects/:id/delete', async (c) => {
+    if (current(c.get('owner'), c.get('project').id))
+      throw new ClientError('请先停止该项目的生成任务。', 409)
     await db.remove(c.get('project'))
     sessions.discard(c.get('scope'))
     return c.json({ ok: true })
@@ -196,7 +265,13 @@ export function api(db: Storage, transport?: typeof fetch) {
   app.get('/api/projects/:id/version/:rev', async (c) =>
     c.json(await db.snapshot(c.get('project'), Number(c.req.param('rev')))),
   )
+  // 阻止旧页面写入项目的版本指针，历史预览只读上面的快照接口。
+  app.post('/api/projects/:id/switch', () => {
+    throw new ClientError('历史版本仅供预览，请刷新工作台。', 409)
+  })
   app.post('/api/projects/:id/save', async (c) => {
+    if (current(c.get('owner'), c.get('project').id))
+      throw new ClientError('项目正在生成，暂时不能覆盖版本。', 409)
     const p = await db.save(c.get('project'), commitSchema.parse(await c.req.json()))
     sessions.discard(c.get('scope'))
     return c.json(await db.detail(p))
@@ -237,41 +312,90 @@ export function api(db: Storage, transport?: typeof fetch) {
         task.answer(entry.info.reason === 'ask' ? entry.info.message : '', input.prompt, library)
       task.check = 'unchecked'
     } else sessions.discard(scope)
-    running.set(key, p.id)
-    c.header('X-Accel-Buffering', 'no')
-    return streamSSE(c, async (stream) => {
-      const ctrl = new AbortController()
-      stream.onAbort(() => ctrl.abort())
-      const signal = AbortSignal.any([c.req.raw.signal, ctrl.signal])
-      const pulse = setInterval(() => void stream.write(': ping\n\n').catch(() => ctrl.abort()), 10000)
-      const recentSteps: string[] = []
-      const send = async (msg: EventData) => {
-        if (msg.type === 'step') {
-          recentSteps.push(msg.text)
-          if (recentSteps.length > config.stallThreshold * 2) recentSteps.shift()
-        }
-        await stream.writeSSE({ data: JSON.stringify(msg) })
-      }
+    const resumable = !!input.runId && !input.local && enabled
+    const run = new AgentRun(p.id, {
+      id: resumable ? input.runId! : '',
+      request: task.request,
+      replies: [...task.replies],
+      progress: '正在准备…',
+      actions: [...(entry?.info.recentSteps ?? [])],
+    })
+    running.set(key, run)
+    const send = run.send.bind(run)
+    async function execute() {
       try {
-        const draft = await generate(p, input, signal, send, transport, {
+        const browserCheck = sessions.checker(scope, (event: AgentCheck) => send(event))
+        const backgroundCheck = createCheck(db, p)
+        const draft = await generate(p, input, run.signal, send, transport, {
           task,
-          check: sessions.checker(scope, send),
+          check: async (kind, files, signal) => {
+            if (!resumable) return browserCheck(kind, files, signal)
+            try {
+              return await backgroundCheck(kind, files, signal)
+            } catch (error) {
+              signal.throwIfAborted()
+              // 兼容尚未安装后台浏览器的旧部署，不能跳过真实启动检查。
+              if (!(error instanceof PreviewUnavailable) || !run.observed) throw error
+              await send({ type: 'step', text: '后台检查不可用，改用当前工作台预检' })
+              return browserCheck(kind, files, signal)
+            }
+          },
         })
-        signal.throwIfAborted()
-        await send({ type: 'result', draft: { ...draft, replies: task.replies } })
+        run.signal.throwIfAborted()
+        if (resumable) {
+          // 只有最后一次修改后的代码通过预检才能提交。保存不依赖任何页面的连接。
+          if (task.check !== 'previewed') throw new ClientError('未通过预览检查，草稿未提交。')
+          run.saving = true
+          await send({ type: 'step', text: '预检通过，保存版本' })
+          await db.save(
+            p,
+            commitSchema.parse({
+              ...draft,
+              request: task.request,
+              replies: task.replies,
+              revision: p.revision,
+              aspectRatio: p.aspectRatio,
+              actions: run.state.actions,
+            }),
+          )
+          await send({ type: 'sync' })
+        } else {
+          await send({ type: 'result', draft: { ...draft, replies: task.replies } })
+        }
       } catch (e) {
-        if (signal.aborted) return
-        if (e instanceof Pause)
-          await send({ type: 'paused', paused: sessions.pause(scope, task, e, recentSteps) })
-        else
+        const message =
+          e instanceof ClientError || e instanceof PreviewUnavailable
+            ? e.message
+            : '生成中断，请检查服务配置并重试。'
+        if (run.signal.aborted) {
+          if (resumable) {
+            const { id, request, replies, actions } = run.state
+            const stopped = { id, request, replies, actions, revision: p.revision }
+            try {
+              await db.recordStop(p, stopped)
+              await send({ type: 'stopped', task: stopped })
+            } catch {
+              await send({ type: 'error', text: '任务已停止，但未能写入对话记录。输入已恢复。' })
+            }
+          } else await send({ type: 'stopped' })
+        } else if (e instanceof Pause || (resumable && !run.saving)) {
+          // 用户关闭标签页后也能查看出错原因、原始输入和最近操作，不自动重试付费请求。
+          const pause = e instanceof Pause ? e : new Pause('error', message)
           await send({
-            type: 'error',
-            text: e instanceof ClientError ? e.message : '生成中断，请检查服务配置并重试。',
+            type: 'paused',
+            paused: sessions.pause(scope, task, pause, run.state.actions, run.state.usage),
           })
+        } else await send({ type: 'error', text: message })
       } finally {
-        clearInterval(pulse)
         running.delete(key)
+        run.finish()
       }
+    }
+    c.header('X-Accel-Buffering', 'no')
+    return streamSSE(c, (stream) => {
+      const watching = run.watch(stream, c.req.raw.signal)
+      void execute()
+      return watching
     })
   })
   return app

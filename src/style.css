@@ -165,7 +165,7 @@ textarea {
 .project-name:hover,
 .model:not(:disabled):hover,
 .model[aria-expanded='true'],
-.project-row:hover,
+.project-open:not(:disabled):hover,
 .options button:not(:disabled):hover {
   background: var(--hover);
   color: white;
@@ -495,7 +495,14 @@ textarea {
   margin: 8px 0;
 }
 .steps li svg.spin {
+  flex: none;
   color: var(--accent);
+}
+.running .steps span {
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
 }
 .inline-files {
   display: grid;
@@ -522,8 +529,11 @@ textarea {
   cursor: pointer;
 }
 .pause-steps ol {
-  padding-left: 20px;
+  padding-left: 3em;
   margin: 6px 0 10px;
+  max-height: min(28vh, 240px);
+  overflow-y: auto;
+  line-height: 1.8;
 }
 .paused-task {
   padding: 12px 14px;
@@ -552,6 +562,25 @@ textarea {
   padding: 10px calc(var(--in) - 3px) 0;
   position: relative;
   flex: none;
+}
+.background-task {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 100%;
+  padding: 4px 6px;
+  margin-bottom: 6px;
+  color: var(--muted);
+  font-size: 12px;
+  white-space: nowrap;
+}
+.background-task span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.background-task:hover {
+  color: var(--ink);
+  background: var(--hover);
 }
 .quick {
   display: flex;
@@ -881,6 +910,7 @@ input::placeholder {
   background: var(--selected);
   color: white;
 }
+.preview-area,
 .preview,
 .editor,
 .data-panel,
@@ -889,6 +919,40 @@ input::placeholder {
   min-height: 0;
   min-width: 0;
   position: relative;
+}
+.preview-area {
+  display: flex;
+  flex-direction: column;
+}
+.history-preview,
+.history-preview span {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+}
+.history-preview {
+  padding: 6px 14px;
+  color: var(--accent);
+  background: #c4b7ff0e;
+  border-bottom: 1px solid var(--border);
+  font-size: 13px;
+  flex-wrap: wrap;
+}
+.history-preview svg {
+  width: 15px;
+  height: 15px;
+}
+.history-preview small {
+  color: var(--quiet);
+  font-size: 12px;
+}
+.history-preview button {
+  margin-left: auto;
+}
+@media (max-width: 440px) {
+  .history-preview small {
+    display: none;
+  }
 }
 .preview {
   display: flex;
@@ -1259,23 +1323,68 @@ input::placeholder {
 }
 .project-row {
   width: 100%;
+  gap: 4px;
+}
+.project-open {
   padding: 11px 9px;
   text-align: left;
   gap: 10px;
 }
-.project-row:focus-visible {
+.project-row button:focus-visible {
   outline-offset: -2px;
 }
-.project-row > svg:first-child {
-  color: var(--quiet);
-  width: 21px;
-  height: 21px;
+.project-open > svg {
+  width: 19px;
+  height: 19px;
 }
-.project-row > svg:last-child {
-  color: var(--muted);
+.project-open:not([aria-current]) > svg,
+.project-action:not(.danger) {
+  color: var(--quiet);
 }
 .project-row strong {
+  max-width: none;
   font-size: 14px;
+}
+.project-row small {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.project-action {
+  padding: 0 8px;
+  min-height: 32px;
+  gap: 5px;
+  font-size: 12px;
+  flex: none;
+}
+.project-action svg {
+  width: 14px;
+  height: 14px;
+}
+.project-action:not(:disabled):hover {
+  background: var(--hover);
+}
+.project-action.danger:not(:disabled):hover {
+  background: #ff989c18;
+}
+.project-dialog {
+  width: min(410px, 92vw);
+}
+.project-dialog strong {
+  color: var(--ink);
+  overflow-wrap: anywhere;
+}
+@media (max-width: 500px) {
+  .project-open {
+    gap: 6px;
+    padding-inline: 4px;
+  }
+  .project-action {
+    min-height: 40px;
+    min-width: 42px;
+  }
+  .project-action svg {
+    display: none;
+  }
 }
 .modal-list small {
   font-size: 11px;
@@ -1682,7 +1791,7 @@ tr:hover td {
     gap: 0;
     background: var(--rail);
   }
-  .preview,
+  .preview-area,
   .code-panel,
   .data-panel {
     background: var(--canvas);

@@ -7,6 +7,81 @@ import type { Boot, AgentCheck, Project } from '../shared/model'
 import { AgentSessions } from '../server/agent-sessions'
 import { AgentTask } from '../server/agent-context'
 import { Pause } from '../server/agent-tools'
+import { randomUUID } from 'node:crypto'
+import { setTimeout as delay } from 'node:timers/promises'
+import { reply, write, finish } from './fixture'
+import type { EventData } from '../shared/model'
+import { AgentRun } from '../server/agent-run'
+
+test('重复或并发新建复用空白项目，保留比例，跳过其他工作区、草稿和已有内容', async (t) => {
+  const db = await openStorage('', 'memory://')
+  t.after(() => db.close())
+  const app = api(db)
+  const initial = { host: '127.0.0.1', 'x-forma': '1' }
+  const login = async () => ({
+    ...initial,
+    cookie: (await app.request('/api/boot', { headers: initial })).headers.get('set-cookie')!.split(';')[0],
+  })
+  const headers = await login()
+  const post = (path: string, body: unknown, user = headers) =>
+    app.request('/api/projects' + path, { method: 'POST', headers: user, body: JSON.stringify(body) })
+  const open = async (input: object = {}, user = headers) => {
+    const r = await post('', { template: 'blank', ...input }, user)
+    assert.equal(r.status, 200)
+    return (await r.json()) as Project
+  }
+  const list = async () => ((await (await app.request('/api/boot', { headers })).json()) as Boot).projects
+  const first = await Promise.all(Array.from({ length: 5 }, () => open()))
+  assert.equal(new Set(first.map((p) => p.id)).size, 1)
+  assert.equal((await list()).length, 1)
+  const id = first[0].id
+  assert.notEqual((await open({}, await login())).id, id)
+  const ratio = await open({ aspectRatio: '16:9' })
+  assert.equal(ratio.id, id)
+  assert.equal((await open()).aspectRatio, '16:9')
+  const other = await open({ draftIds: [id] })
+  assert.notEqual(other.id, id)
+  assert.equal((await open()).id, other.id)
+  assert.equal((await post('/' + other.id + '/rename', { name: '已取名的计划' })).status, 200)
+  assert.equal((await open()).id, id)
+  assert.equal(
+    (await post('/' + id + '/data', { op: 'add', collection: 'scores', body: { value: 77 } })).status,
+    200,
+  )
+  const unused = await open()
+  assert.notEqual(unused.id, id)
+  assert.notEqual(unused.id, other.id)
+  assert.equal((await list()).length, 3)
+  await db.recordStop(unused, {
+    id: randomUUID(),
+    revision: 0,
+    request: '保留对话',
+    replies: [],
+    actions: [],
+  })
+  const fresh = await open()
+  assert.notEqual(fresh.id, unused.id)
+  assert.equal(
+    (
+      await post('/' + fresh.id + '/save', {
+        revision: 0,
+        mode: 'manual',
+        request: '',
+        summary: '',
+        files: { 'App.tsx': 'export default () => null' },
+      })
+    ).status,
+    200,
+  )
+  assert.notEqual((await open()).id, fresh.id)
+  const limit = 40
+  for (let i = (await list()).length; i < limit; i++) {
+    assert((await post('', { template: 'tasks' })).ok)
+  }
+  assert.equal((await list()).length, limit)
+  assert.equal((await open()).revision, 0, '达到项目上限也可复用空白项目')
+  assert.equal((await list()).length, limit)
+})
 
 test('deleting the last project keeps the workspace empty across boots', async (t) => {
   const db = await openStorage('', 'memory://')
@@ -134,6 +209,134 @@ test('guest access, CRUD, stale edits, restart persistence and project isolation
   await again.close()
 })
 
+test('预览 v1 不改变 v2 的源码、对话或 AI 输入，后续保存从最新版继续', async (t) => {
+  mkdirSync('test-results', { recursive: true })
+  const directory = mkdtempSync('test-results/preview-') + '/data'
+  let db = await openStorage('', directory)
+  t.after(() => db.close())
+  let app = api(db)
+  const base = { host: '127.0.0.1', 'x-forma': '1' }
+  const login = async () => ({
+    ...base,
+    cookie: (await app.request('/api/boot', { headers: base })).headers.get('set-cookie')!.split(';')[0],
+  })
+  const headers = await login()
+  const post = (path: string, body: object, user = headers) =>
+    app.request('/api/projects' + path, { method: 'POST', headers: user, body: JSON.stringify(body) })
+  const project = (await (await post('', { template: 'jump' })).json()) as Project
+  const path = '/' + project.id + '/'
+  const view = async () =>
+    (await (await app.request('/api/projects' + path + 'view', { headers })).json()) as Project
+  const first = await view()
+  const change = {
+    revision: 1,
+    mode: 'manual',
+    request: '只在第二版出现',
+    summary: '第二版',
+    actions: ['第二版的操作'],
+    replies: [{ question: '要加什么？', answer: '第二版的回答' }],
+    files: { 'App.tsx': 'export default () => <b>two</b>' },
+  }
+  assert.equal((await post(path + 'save', change)).status, 200)
+  const second = await view()
+  const snapshot = (n: number, user = headers) =>
+    app.request('/api/projects' + path + 'version/' + n, { headers: user })
+  assert.equal((await snapshot(1, await login())).status, 404)
+  assert.equal((await snapshot(3)).status, 404)
+  const prompt = (p: Project) => new AgentTask(p, '继续修改').prepare(0).prompt
+  const before = prompt(second)
+  assert.ok(before.includes(change.request))
+  assert.deepEqual(await (await snapshot(1)).json(), first.files)
+  assert.deepEqual(await view(), second)
+  assert.equal((await post(path + 'switch', { revision: 2, target: 1 })).status, 409)
+  assert.equal((await post(path + 'save', change)).status, 409)
+  assert.equal((await post(path + 'save', { ...change, revision: 2, mode: 'restore' })).status, 409)
+  await db.close()
+  db = await openStorage('', directory)
+  app = api(db)
+  const reopened = await view()
+  assert.deepEqual(reopened, second)
+  assert.equal(prompt(reopened), before)
+  assert.equal(prompt({ ...reopened, revision: 1 }), before, '版本号不能筛掉整段对话')
+  const edit = {
+    ...change,
+    revision: 2,
+    request: '从最新保存的游戏继续修改',
+    summary: '第三版',
+    replies: [],
+    actions: [],
+    files: { 'App.tsx': 'export default () => <b>three</b>' },
+  }
+  const writes = await Promise.all([post(path + 'save', edit), post(path + 'save', edit)])
+  assert.deepEqual(writes.map((r) => r.status).sort(), [200, 409])
+  const third = await view()
+  assert.equal(third.revision, 3)
+  assert.deepEqual(third.files, edit.files)
+  assert.deepEqual(
+    third.versionHistory.map((v) => v.revision),
+    [3, 2, 1],
+  )
+  assert.deepEqual(
+    third.versions.map((v) => v.revision),
+    [3, 2, 1],
+  )
+  assert.deepEqual(
+    third.conversation,
+    [1, 2, 3].map((revision) => ({ kind: 'version', revision })),
+  )
+  assert.equal(third.versions[0].parentRevision, 2)
+  assert.ok(prompt(third).includes(edit.request))
+  assert.ok(prompt(third).includes(change.request))
+  const legacy = {
+    ...third,
+    versions: third.versions.map((v) => (v.revision === 3 ? { ...v, parentRevision: 1 } : v)),
+  }
+  assert.equal(prompt(legacy), prompt(third), '旧分支关系不能改变模型输入')
+})
+
+test('项目对话按发生顺序保留停止记录与修改，超过 50 轮仍可回看', async (t) => {
+  const db = await openStorage('', 'memory://')
+  t.after(() => db.close())
+  let p = await db.create('owner', 'blank')
+  const stop = async (id: string) =>
+    db.recordStop(p, {
+      id,
+      revision: p.revision,
+      request: '停止 ' + id,
+      replies: [],
+      actions: ['保留操作 ' + id],
+    })
+  await stop('before')
+  for (let i = 1; i <= 52; i++) {
+    p = await db.save(p, {
+      revision: p.revision,
+      summary: '完成' + i,
+      request: '需求' + i,
+      mode: 'manual',
+      actions: [],
+      files: { 'App.tsx': 'export default () => ' + i },
+    })
+  }
+  await stop('on52')
+  await db.snapshot(p, 1)
+  await stop('afterPreview')
+  const full = await db.detail(p)
+  assert.equal(full.versions.length, 52)
+  assert.equal(full.conversation.length, 55)
+  assert.deepEqual(full.conversation[0], { kind: 'stopped', id: 'before' })
+  assert.deepEqual(
+    full.conversation.slice(-5).map((e) => (e.kind === 'stopped' ? e.id : e.kind + e.revision)),
+    ['version50', 'version51', 'version52', 'on52', 'afterPreview'],
+  )
+  assert.deepEqual(
+    full.stopped?.map((t) => t.id),
+    ['before', 'on52', 'afterPreview'],
+  )
+  assert.ok(!new AgentTask(full, '新消息').prepare(0).prompt.includes('停止'))
+  assert.deepEqual((await db.detail(await db.create('owner', 'blank'))).conversation, [])
+  await db.remove(p)
+})
+
 test('checks and paused drafts belong to their session, project, revision and one-time id', async () => {
   const sessions = new AgentSessions()
   const project: Project = {
@@ -144,6 +347,8 @@ test('checks and paused drafts belong to their session, project, revision and on
     updated: '',
     files: { 'App.tsx': 'base' },
     versions: [],
+    versionHistory: [],
+    conversation: [],
   }
   const key = 'owner:one'
   const task = new AgentTask(project, '修改页面')
@@ -176,4 +381,219 @@ test('checks and paused drafts belong to their session, project, revision and on
   abort.abort()
   await assert.rejects(waiting, { name: 'AbortError' })
   assert.throws(() => sessions.report(key, check!.id), /不存在/)
+})
+
+function readEvents(response: Response) {
+  assert.equal(response.status, 200)
+  const reader = response.body!.getReader()
+  const decoder = new TextDecoder()
+  let buffer = ''
+  async function until<T extends EventData['type']>(type: T) {
+    for (;;) {
+      const split = buffer.indexOf('\n\n')
+      if (split < 0) {
+        const part = await reader.read()
+        assert(!part.done, 'stream ended before ' + type)
+        buffer += decoder.decode(part.value, { stream: true })
+        continue
+      }
+      const line = buffer.slice(0, split)
+      buffer = buffer.slice(split + 2)
+      if (!line.startsWith('data:')) continue
+      const event = JSON.parse(line.slice(5)) as EventData
+      if (event.type === 'error') throw Error(event.text)
+      if (event.type === type) return event as Extract<EventData, { type: T }>
+    }
+  }
+  return { until, close: () => reader.cancel() }
+}
+
+test(
+  '关页继续后续推理，刷新接回同一任务，跨工作区不可见，无页面也只保存一次',
+  { timeout: 20000 },
+  async (t) => {
+    const db = await openStorage('', 'memory://')
+    t.after(() => db.close())
+    let calls = 0
+    let release!: () => void
+    const gate = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    let acceptCheck!: () => void
+    const checking = new Promise<void>((resolve) => {
+      acceptCheck = resolve
+    })
+    let checks = 0
+    const app = api(
+      db,
+      async () => {
+        if (++calls === 1) {
+          await gate
+          return reply(write)
+        }
+        assert.equal(calls, 2)
+        return reply(finish)
+      },
+      () => async (kind, files) => {
+        checks++
+        assert.equal(kind, 'preview')
+        assert(files['App.tsx'])
+        await checking
+        return undefined
+      },
+    )
+    const headers = { host: '127.0.0.1', 'x-forma': '1' }
+    const account = async () => ({
+      ...headers,
+      cookie: (await app.request('/api/boot', { headers })).headers.get('set-cookie')!.split(';')[0],
+    })
+    const owner = await account(),
+      outsider = await account()
+    const post = (path: string, body: unknown, user = owner) =>
+      app.request('/api/projects' + path, { method: 'POST', headers: user, body: JSON.stringify(body) })
+    const p = (await (await post('', { template: 'blank' })).json()) as Project
+    const route = '/' + p.id
+    const view = async () =>
+      (await (await app.request('/api/projects' + route + '/view', { headers: owner })).json()) as Project
+    const id = randomUUID()
+    const path = '/api/projects' + route + '/events/' + id
+    const data = { revision: 0, prompt: '修改骑马跳跃高度', runId: id }
+    const first = readEvents(await post(route + '/generate', data))
+    assert.equal((await first.until('snapshot')).task.request, data.prompt)
+    await first.until('step')
+    while (!calls) await delay(1)
+    await first.close()
+    release()
+    for (let i = 0; i < 120 && !checks; i++) await delay(10)
+    const project = await view()
+    assert.equal(project.active?.id, id)
+    assert(project.active.actions.includes('创建 App.tsx'))
+    assert.equal(project.revision, 0)
+    assert.equal(calls, 2, '离开页面后应直接开始下一轮')
+    assert.equal(checks, 1, '无人查看时也要启动预检')
+    const boot = async (headers = owner) =>
+      (await (await app.request('/api/boot', { headers })).json()) as Boot
+    assert.equal((await boot()).runningProjectId, p.id)
+    assert.equal((await boot(outsider)).runningProjectId, undefined)
+    const empty = (await (await post('', { template: 'blank' })).json()) as Project
+    assert.notEqual(empty.id, p.id, '不能复用正在后台执行的项目')
+    assert.equal((await post(route + '/generate', data)).status, 429)
+    assert.equal((await app.request(path, { headers: outsider })).status, 404)
+    assert.equal((await post(route + '/stop', { id }, outsider)).status, 404)
+    const second = readEvents(await app.request(path, { headers: owner }))
+    const snap = await second.until('snapshot')
+    assert.equal(snap.task.request, data.prompt)
+    assert.deepEqual(snap.task.actions, project.active.actions)
+    assert.equal((await post(route + '/check', { id: randomUUID() })).status, 409)
+    await second.close()
+    acceptCheck()
+    for (let i = 0; i < 120 && (await view()).active; i++) await delay(10)
+    const saved = await view()
+    assert.equal(checks, 1)
+    assert.equal((await boot()).runningProjectId, undefined)
+    assert.equal(saved.active, undefined)
+    assert.equal(saved.revision, 1)
+    assert.equal(saved.versions[0].request, data.prompt)
+    assert(saved.versions[0].actions.includes('创建 App.tsx'))
+    assert(saved.versions[0].actions.includes('编译和预览通过'))
+    assert.equal(saved.versions.length, 1)
+    assert.equal(calls, 2)
+    const late = readEvents(await app.request(path, { headers: owner }))
+    await late.until('sync')
+    assert.equal((await view()).revision, 1)
+  },
+)
+
+test(
+  '停止后保存需求、最新补充和操作记录，重开数据库仍能查看，且不产生新版本',
+  { timeout: 25000 },
+  async (t) => {
+    mkdirSync('test-results', { recursive: true })
+    const directory = mkdtempSync('test-results/stopped-') + '/pg'
+    let db = await openStorage('', directory)
+    t.after(() => db.close())
+    let requests = 0
+    let cancelled = false
+    const app = api(db, async (_url, init) => {
+      if (++requests === 1) return reply(['ask_user', { question: '修改哪里？' }])
+      return new Promise((_resolve, reject) => {
+        init?.signal?.addEventListener(
+          'abort',
+          () => {
+            cancelled = true
+            reject(init.signal!.reason)
+          },
+          { once: true },
+        )
+      })
+    })
+    const initial = { host: '127.0.0.1', 'x-forma': '1' }
+    const boot = await app.request('/api/boot', { headers: initial })
+    const headers = { ...initial, cookie: boot.headers.get('set-cookie')!.split(';')[0] }
+    const post = (path: string, body: unknown) =>
+      app.request('/api/projects' + path, { headers, method: 'POST', body: JSON.stringify(body) })
+    const p = (await (await post('', { template: 'jump' })).json()) as Project
+    const path = '/' + p.id
+    const view = async (server = app) =>
+      (await (await server.request('/api/projects' + path + '/view', { headers })).json()) as Project
+    const prompt = '调整难度'
+    const replyText = '只调第二关，保留角色升级'
+    const first = readEvents(
+      await post(path + '/generate', { runId: randomUUID(), revision: p.revision, prompt }),
+    )
+    const paused = (await first.until('paused')).paused
+    assert.equal((await app.request('/api/projects' + path + '/version/1', { headers })).status, 200)
+    const runId = randomUUID()
+    const body = { revision: p.revision, runId, resume: paused.id, prompt: replyText, hasReply: true }
+    const second = readEvents(await post(path + '/generate', body))
+    const snap = await second.until('snapshot')
+    assert.equal((await app.request('/api/projects' + path + '/version/1', { headers })).status, 200)
+    assert.equal(snap.task.replies[0].answer, replyText)
+    while (requests < 2) await delay(1)
+    assert.equal((await post(path + '/stop', { id: randomUUID() })).status, 200)
+    assert.equal((await view()).active?.id, runId)
+    await post(path + '/stop', { id: runId })
+    const event = await second.until('stopped')
+    assert(cancelled)
+    assert.equal(event.task?.request, prompt)
+    assert.deepEqual(event.task?.replies, [{ question: '修改哪里？', answer: replyText }])
+    assert(event.task?.actions.some((item) => item.includes('继续执行')))
+    await post(path + '/stop', { id: runId })
+    const before = await view()
+    assert.equal(before.active, undefined)
+    assert.equal(before.paused, undefined)
+    assert.deepEqual(before.stopped, [event.task])
+    assert.equal(before.revision, p.revision)
+    assert.equal(before.versions.length, 1)
+    await db.close()
+    db = await openStorage('', directory)
+    const reopened = await view(api(db))
+    assert.deepEqual(reopened.stopped, before.stopped)
+    assert.equal(reopened.revision, p.revision)
+    assert.equal(requests, 2)
+  },
+)
+
+test('关闭最后一个页面不会取消后台任务，显式停止仍可立即取消，旧草稿协议保持原行为', async () => {
+  for (const id of [randomUUID(), '']) {
+    const state = { id, request: '测试', actions: [], replies: [], progress: '准备' }
+    const run = new AgentRun('game', state)
+    const disconnect = new AbortController()
+    const watching = run.watch(
+      {
+        writeSSE: async () => {},
+        onAbort: () => {},
+        aborted: false,
+      } as unknown as Parameters<AgentRun['watch']>[0],
+      disconnect.signal,
+    )
+    assert.equal(run.observed, true)
+    disconnect.abort()
+    await watching
+    assert.equal(run.observed, false)
+    assert.equal(run.signal.aborted, !id)
+    run.stop()
+    assert.equal(run.signal.aborted, true)
+    run.finish()
+  }
 })

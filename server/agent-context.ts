@@ -73,7 +73,9 @@ export class AgentTask {
     this.candidates = library?.automatic ?? []
     this.files = { ...base.files }
     this.inline = { ...base.files }
+    // 按项目对话的时间顺序取最近几轮，历史预览和旧版本的父子关系不参与筛选。
     this.history = base.versions
+      .filter((v) => v.mode !== 'restore')
       .slice(0, historyLimit)
       .reverse()
       .map((v) => ({ request: v.request.slice(0, requestExcerpt), result: v.summary }))
@@ -153,6 +155,14 @@ export class AgentTask {
           (text) => tokens(JSON.stringify({ truncated: true, excerpt: text })) <= config.toolResultTokens,
         ),
       }
+    // 同一份读取或搜索结果只保留最近一次，避免每轮重复发送相同的源码。
+    if (tool === 'read_file' || tool === 'search_code' || tool === 'list_files') {
+      const value = JSON.stringify(result)
+      const index = this.observations.findIndex(
+        (o) => o.tool === tool && o.path === path && JSON.stringify(o.result) === value,
+      )
+      if (index >= 0) this.observations.splice(index, 1)
+    }
     this.observations.push({ tool, result, path })
   }
   private render() {
@@ -207,7 +217,18 @@ export class AgentTask {
     this.observations = previous.slice(-1)
     const size = () => fixedTokens + tokens(this.render())
     while (this.history.length && size() > config.compactTarget) this.history.shift()
-    while (this.answers.length > 1 && size() >= config.compactAt) this.answers.shift()
+    // 在单独的模型输入副本中优先保留最新补充，避免每删除一条都重新分词整个上下文。
+    if (this.answers.length > 1 && size() >= config.compactAt) {
+      const answers = this.answers
+      this.answers = answers.slice(-1)
+      let room = config.compactTarget - size()
+      for (let i = answers.length - 2; i >= 0 && room > 0; i--) {
+        const cost = tokens(JSON.stringify(answers[i])) + 1
+        if (cost > room) break
+        room -= cost
+        this.answers.unshift(answers[i])
+      }
+    }
     // Refill from newest to oldest. Account for each item once, including
     // when hundreds of small tool results are being compacted together.
     let room = config.compactTarget - size()

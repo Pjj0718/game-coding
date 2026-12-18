@@ -127,7 +127,12 @@
         report(e)
       }
     }
-    port.postMessage({ type: 'listening' })
+    // 浏览器建立跨进程 iframe 后，第一条消息可能早于首次布局。等待实际视口再启动游戏。
+    function listen() {
+      if (!innerWidth || !innerHeight) return window.addEventListener('resize', listen, { once: true })
+      port.postMessage({ type: 'listening' })
+    }
+    listen()
   }
   window.addEventListener('message', start)
 })()

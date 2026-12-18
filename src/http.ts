@@ -7,7 +7,8 @@ async function request(path: string, body?: unknown, signal?: AbortSignal) {
     headers: {
       'content-type': 'application/json',
       'x-forma': '1',
-      accept: path.endsWith('/generate') ? 'text/event-stream' : 'application/json',
+      accept:
+        path.endsWith('/generate') || path.includes('/events/') ? 'text/event-stream' : 'application/json',
     },
     signal,
   })
@@ -27,11 +28,19 @@ export async function stream(
   signal: AbortSignal,
   notify: (e: AgentUpdate) => void,
   verify: (check: AgentCheck) => Promise<void>,
+  watch?: string,
 ) {
-  const res = await request(endpoint(id) + '/generate', body, signal)
+  const res = watch
+    ? await request(endpoint(id) + '/events/' + encodeURIComponent(watch), undefined, signal)
+    : await request(endpoint(id) + '/generate', body, signal)
   const reader = res.body!.pipeThrough(new TextDecoderStream()).getReader()
   let buffer = ''
-  let result: Draft | { paused: PausedTask } | undefined
+  let result:
+    | Draft
+    | { paused: PausedTask }
+    | { sync: true }
+    | { stopped: Extract<EventData, { type: 'stopped' }> }
+    | undefined
   try {
     while (true) {
       const { done, value } = await reader.read()
@@ -43,7 +52,9 @@ export async function stream(
         if (!line.startsWith('data:')) continue
         const msg = JSON.parse(line.slice(5)) as EventData
         if (msg.type === 'error') throw Error(msg.text)
-        if (msg.type === 'result') result = msg.draft
+        if (msg.type === 'sync') result = { sync: true }
+        else if (msg.type === 'stopped') result = { stopped: msg }
+        else if (msg.type === 'result') result = msg.draft
         else if (msg.type === 'paused') result = { paused: msg.paused }
         else if (msg.type === 'check') {
           let error: string | undefined
@@ -57,7 +68,7 @@ export async function stream(
         } else notify(msg)
       }
     }
-    if (!result) throw Error('连接已断开，请重新提交')
+    if (!result) throw Error('连接已断开，请刷新页面查看原任务。')
     return result
   } finally {
     await reader.cancel().catch(() => {})

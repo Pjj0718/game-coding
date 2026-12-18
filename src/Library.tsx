@@ -81,7 +81,7 @@ export default function Library({
   query: string
 }) {
   const [tab, choose] = useState(0)
-  const { projects, player } = s.boot!
+  const { projects, player, runningProjectId } = s.boot!
   const filter = (name: string) => name.toLowerCase().includes(query.toLowerCase().trim())
   const items = games.filter(
     (g) => g.active && (tab === 1 ? g.favorite : !!g.played) && filter(g.name + ' ' + g.author),
@@ -145,7 +145,9 @@ export default function Library({
                 <button className="gc-work-name" disabled={s.busy} onClick={() => s.pick(p.id)}>
                   <strong>{p.name}</strong>
                   <small className={'gc-badge' + (game?.active ? ' gc-live' : '')}>
-                    {game?.active ? (
+                    {p.id === runningProjectId ? (
+                      'AI 执行中'
+                    ) : game?.active ? (
                       <>
                         <Check />
                         {p.revision === game.revision && p.aspectRatio === game.aspectRatio

@@ -33,7 +33,8 @@ export function ModelMenu({ s, paused = false }: { s: Studio; paused?: boolean }
   const menuId = useId()
   const model = s.boot?.model ?? null
   const mixed = s.modelMode === 'mixed'
-  const notice = model ? '暂时只提供 DeepSeek 一个模型。' : '未配置 DeepSeek，仍可手写代码。'
+  const effort = s.boot?.reasoningEffort === 'high' ? '思考强度为 High。' : ''
+  const notice = model ? '暂时只提供 DeepSeek 一个模型。' + effort : '未配置 DeepSeek，仍可手写代码。'
   const execution = mixed && model ? '当前按单模型运行。' : ''
   const name = !model ? '未配置模型' : mixed ? '混合模型模式' : 'DeepSeek Flash'
   const disabled = s.busy || paused

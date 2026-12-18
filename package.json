@@ -14,9 +14,11 @@
     "check": "tsc --noEmit",
     "start": "tsx server/main.ts",
     "test": "tsx --test tests/model.test.ts tests/storage.test.ts tests/games.test.ts tests/skills.test.ts",
+    "test:preflight": "tsx scripts/runtime.ts && tsx --test tests/preflight.test.ts",
     "e2e:skills": "tsx tests/skills-browser.ts",
     "e2e:games": "tsx tests/games-browser.ts",
     "e2e:swipe": "tsx tests/swipe-browser.ts",
+    "e2e:navigation": "tsx tests/navigation-browser.ts",
     "e2e": "tsx tests/browser.ts",
     "e2e:agent": "tsx tests/agent-browser.ts"
   },
@@ -34,6 +36,7 @@
     "lucide-react": "^0.562.0",
     "monaco-editor": "^0.55.1",
     "pg": "^8.16.3",
+    "playwright-core": "^1.57.0",
     "react": "^19.2.3",
     "react-dom": "^19.2.3",
     "tsx": "^4.21.0",
@@ -46,7 +49,6 @@
     "@types/react": "^19",
     "@types/react-dom": "^19",
     "@vitejs/plugin-react": "^5.1.2",
-    "playwright-core": "^1.57.0",
     "prettier": "^3.10.3",
     "typescript": "~5.9.3",
     "vite": "^7.3.0"

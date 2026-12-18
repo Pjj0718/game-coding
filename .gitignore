@@ -5,6 +5,7 @@ node_modules/
 .forma/
 dist/
 public/preview-runtime.js
+public/preview-check.js
 test-results/
 *.log
 *.tsbuildinfo

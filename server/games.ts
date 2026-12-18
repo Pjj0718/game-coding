@@ -51,10 +51,11 @@ export function gameStore(query: <T>(q: SQL) => Promise<T[]>) {
     const output = await buildGame(p.files, build).catch(() => {
       throw new ClientError('编译失败，请在预览中修复后再发布。')
     })
+    // 编译后重新核对并锁定最新版本，避免并发保存后发布过期源码。
     // 仅旧版自适应应用可在首次发布时补选比例，与发布快照一并提交。
     const source = p.aspectRatio
       ? sql`SELECT id,revision,aspect_ratio FROM forma_projects
-          WHERE id=${p.id} AND revision=${p.revision} AND aspect_ratio=${p.aspectRatio}`
+          WHERE id=${p.id} AND revision=${p.revision} AND aspect_ratio=${p.aspectRatio} FOR UPDATE`
       : sql`UPDATE forma_projects SET aspect_ratio=${form.aspectRatio}
           WHERE id=${p.id} AND revision=${p.revision} AND aspect_ratio IS NULL
           RETURNING id,revision,aspect_ratio`
@@ -62,7 +63,6 @@ export function gameStore(query: <T>(q: SQL) => Promise<T[]>) {
     INSERT INTO game_releases(id,project_id,author_id,name,description,revision,aspect_ratio,build)
     SELECT ${randomUUID()},id,${viewer},${form.name},${form.description},revision,aspect_ratio,${JSON.stringify(output)}::jsonb FROM selected
     ON CONFLICT(project_id) DO UPDATE SET name=excluded.name,description=excluded.description,revision=excluded.revision,aspect_ratio=excluded.aspect_ratio,build=excluded.build,published=now(),active=true
-    WHERE game_releases.revision<=excluded.revision
     RETURNING id,name,description,revision,active,aspect_ratio AS "aspectRatio"`)
     if (!saved) throw new ClientError('作品有新版本，请刷新后再发布。', 409)
     return saved

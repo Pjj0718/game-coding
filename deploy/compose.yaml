@@ -14,6 +14,12 @@ services:
     # A fixed name also prevents accidentally scaling a single PGlite directory.
     container_name: game-coding-app
     init: true
+    # Keep Chromium's native sandbox enabled. Only its namespace setup needs chroot.
+    cap_drop: [ALL]
+    cap_add: [SYS_CHROOT]
+    security_opt:
+      - no-new-privileges:true
+      - seccomp=/srv/game-coding/playwright-1.57.0-seccomp.json
     restart: unless-stopped
     stop_grace_period: 45s
     env_file: /srv/game-coding/app.env

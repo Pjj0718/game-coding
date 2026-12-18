@@ -8,6 +8,7 @@ import { api } from './server/api.ts'
 
 await access('dist/index.html')
 await access('dist/preview-runtime.js')
+await access('dist/preview-check.js')
 await access('dist/skill-sky.svg')
 await access('server/prompts/skill-matcher.md')
 const directory = join(await mkdtemp(join(tmpdir(), 'game-coding-check-')), 'pg')

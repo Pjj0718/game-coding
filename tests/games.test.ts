@@ -96,6 +96,13 @@ test('发布快照、访客权限、按游戏隔离存档、下线恢复和删�
   assert.equal(v2.id, live.id)
   const output = JSON.stringify(await json(g + 'play', guest))
   assert(output.includes('game-v2') && !output.includes('do-not-publish-this'))
+  await call(p + 'version/1', author)
+  await call(p + 'switch', author, { revision: 2, target: 1 }, 409)
+  assert.equal(JSON.stringify(await json(g + 'play', guest)), output)
+  assert.equal((await records(guest, list, 2))[0].stage, 9)
+  assert.equal((await json<Row[]>(p + 'records', author)).length, 1)
+  await call(p + 'publish', author, publish, 409)
+  assert.equal((await json<Project>(p + 'view', author)).revision, 2)
   await call(g + 'data', guest, { revision: 1, request: list }, 409)
   await call(p + 'unpublish', guest, {}, 404)
   await call(p + 'unpublish', author, {})
@@ -107,10 +114,24 @@ test('发布快照、访客权限、按游戏隔离存档、下线恢复和删�
   const empty = await json<Project>('projects', author, { template: 'blank' })
   const legacy = await json<Project>('projects', author, { template: 'tasks' })
   const old = 'projects/' + legacy.id + '/'
+  const copied = await json<Project>('projects', author, { template: 'jump' })
+  const copyPath = 'projects/' + copied.id + '/'
+  await call(copyPath + 'save', author, change)
   await db.close()
   const raw = new PGlite(dir)
   try {
     await raw.query('UPDATE forma_projects SET aspect_ratio=NULL WHERE id=$1', [empty.id])
+    // 旧工作台曾将 v2 项目切回 v1，重启后编辑器应使用最新保存的源码。
+    await raw.query('UPDATE forma_projects SET revision=1 WHERE id=$1', [project.id])
+    // 模拟旧版工作台把 v1 复制成 v3 的旧数据，升级后仍能访问原有的三个编号。
+    await raw.query('UPDATE forma_versions SET parent_revision=NULL WHERE project_id=$1', [copied.id])
+    await raw.query(
+      `INSERT INTO forma_versions(project_id, revision, request, summary, mode, files, actions)
+      SELECT project_id, 3, '恢复至 v1', '旧版副本', 'restore', files, actions
+      FROM forma_versions WHERE project_id=$1 AND revision=1`,
+      [copied.id],
+    )
+    await raw.query('UPDATE forma_projects SET revision=3 WHERE id=$1', [copied.id])
     const tables = await raw.query(
       "select tablename from pg_tables where schemaname='public' and tablename like 'game_%'",
     )
@@ -126,6 +147,19 @@ test('发布快照、访客权限、按游戏隔离存档、下线恢复和删�
   }
   db = await openStorage('', dir)
   app = api(db)
+  const oldCopy = await json<Project>(copyPath + 'view', author)
+  assert.deepEqual(
+    oldCopy.versions.map((v) => v.revision),
+    [3, 2, 1],
+  )
+  assert.deepEqual(
+    oldCopy.versionHistory.map((v) => v.parentRevision),
+    [1, 1, 0],
+  )
+  assert.deepEqual(await json(copyPath + 'version/1', author), oldCopy.files)
+  assert.deepEqual(await json(copyPath + 'view', author), oldCopy)
+  assert.equal((await json<Project>(p + 'view', author)).revision, 2)
+  assert.equal((await one()).revision, 2)
   assert.equal((await one()).aspectRatio, '16:9')
   assert.equal((await json<Project>(p + 'view', author)).aspectRatio, '16:9')
   assert.equal((await json<Project>('projects/' + empty.id + '/view', author)).aspectRatio, '9:16')

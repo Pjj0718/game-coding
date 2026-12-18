@@ -37,6 +37,10 @@ let releaseFollowup!: () => void
 const holdFollowup = new Promise<void>((resolve) => {
   releaseFollowup = resolve
 })
+let resumeAfterWrite!: () => void
+const afterWrite = new Promise<void>((resolve) => {
+  resumeAfterWrite = resolve
+})
 let recoveryRounds = 0
 let renewed = false
 const transport: typeof fetch = async (_url, init) => {
@@ -90,6 +94,7 @@ const transport: typeof fetch = async (_url, init) => {
     return reply(finish)
   }
   if (ctx.request === '放弃测试') return reply(['ask_user', { question: '确定主题？' }])
+  if (index === 2) await afterWrite
   if (ctx.diagnostic) diagnostics.push(ctx.diagnostic)
   if (index === 7) assert.equal(ctx.clarifications.at(-1).answer, '青山')
   if (index === 8) assert.match(ctx.observations.at(-1).result.content, /测试/)
@@ -149,6 +154,22 @@ try {
   await page.getByRole('button', { name: '16:9' }).click()
   await picker.filter({ hasText: '16:9' }).waitFor()
   await send('生成一个带标题的游戏')
+  try {
+    const running = page.locator('.running')
+    await running.getByText('创建 App.tsx', { exact: true }).waitFor()
+    assert.deepEqual(await running.locator('li').allTextContents(), ['创建 App.tsx'])
+    const taskId = (await project()).active?.id
+    assert(taskId)
+    await page.reload()
+    await running.getByText('创建 App.tsx', { exact: true }).waitFor()
+    assert.equal((await project()).active?.id, taskId)
+    assert.equal(await running.locator('.user-msg').innerText(), '生成一个带标题的游戏')
+    await running.locator('summary').click()
+    await running.locator('.pause-steps ol').waitFor()
+    assert.match(await running.locator('.pause-steps ol').innerText(), /更新计划/)
+  } finally {
+    resumeAfterWrite()
+  }
   await text('页面标题用什么？').waitFor()
   assert(await picker.isEnabled())
   assert.equal((await project()).aspectRatio, '16:9')
@@ -160,9 +181,9 @@ try {
   await text('页面标题用什么？').waitFor()
   await send('青山')
   await frame.getByText('青山', { exact: true }).waitFor()
-  assert.equal(saves, 1)
+  assert.equal(saves, 0, '服务端负责保存，浏览器不重复提交')
   assert.equal(index, 11)
-  assert.equal(checks, 6)
+  assert.equal(checks, 0, '有任务编号时由后台完成所有预检')
   assert.equal((await project()).revision, 1)
   assert.deepEqual((await project()).versions[0].replies, [
     { question: '页面标题用什么？', answer: '青山' },
@@ -176,7 +197,7 @@ try {
   assert.equal((await project()).revision, 1)
   await text('继续任务').click()
   await frame.getByText('青山继续').waitFor()
-  assert.equal(saves, 2)
+  assert.equal(saves, 0)
   assert.equal((await project()).revision, 2)
   await send('放弃测试')
   await text('放弃任务').click()
@@ -190,8 +211,15 @@ try {
   await page.getByTitle('停止生成').click()
   while (!cancelled && Date.now() < until) await page.waitForTimeout(50)
   assert(cancelled, '浏览器停止应中止正在执行的模型请求')
+  await page.locator('.stopped').last().getByText('已停止', { exact: true }).waitFor()
+  assert.equal(await page.locator('.stopped .user-msg').last().textContent(), '停止测试')
   await frame.getByText('青山继续').waitFor()
   assert.equal((await project()).revision, 2)
+  await page.reload()
+  await page.locator('.stopped').last().getByText('填回输入框').click()
+  assert.equal(await page.locator('.composer textarea').inputValue(), '停止测试')
+  assert.equal((await project()).active, undefined)
+  assert(!/本次约|本段约|费用不限|预计消费/.test(await page.locator('.chat').innerText()))
   assert.deepEqual(errors, [])
   console.log('OK · 取消请求传播到模型，预览和 v2 均保留')
   await page.context().clearCookies()

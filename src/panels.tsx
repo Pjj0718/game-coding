@@ -15,7 +15,7 @@ import {
 import type { Files, Project, Row } from '../shared/model'
 import { api, endpoint } from './http'
 import { mount } from './sandbox'
-import type { Bundle } from './compiler'
+import { compile, type Bundle } from './compiler'
 const Editor = lazy(() => import('./Editor'))
 
 export function Loading({ text = '加载中…' }: { text?: string }) {
@@ -32,12 +32,14 @@ export function Preview({
   ready,
   fail,
   onData,
+  temporary = false,
 }: {
   bundle: Bundle
   id: string
   ready: () => void
   fail: (m: string) => void
-  onData: () => void
+  onData?: () => void
+  temporary?: boolean
 }) {
   const el = useRef<HTMLIFrameElement>(null)
   const hooks = useRef({ ready, fail, onData })
@@ -45,13 +47,50 @@ export function Preview({
   useEffect(
     () =>
       mount(el.current!, bundle, id, {
+        temporary,
         ready: () => hooks.current.ready(),
         error: (e) => hooks.current.fail(e),
-        onData: () => hooks.current.onData(),
+        onData: () => hooks.current.onData?.(),
       }),
-    [bundle, id],
+    [bundle, id, temporary],
   )
   return <iframe ref={el} title="应用预览" sandbox="allow-scripts allow-forms" />
+}
+// 独立加载和运行历史快照。预览异常不会传给编辑器、对话卡片或发布校验。
+export function HistoryPreview({ id, revision }: { id: string; revision: number }) {
+  const [bundle, setBundle] = useState<Bundle>()
+  const [ready, setReady] = useState(false)
+  const [error, setError] = useState('')
+  useEffect(() => {
+    const ctrl = new AbortController()
+    void api<Files>(endpoint(id) + '/version/' + revision, undefined, ctrl.signal)
+      .then(compile)
+      .then((result) => {
+        if (!ctrl.signal.aborted) setBundle(result)
+      })
+      .catch((e) => {
+        if (!ctrl.signal.aborted) setError(e instanceof Error ? e.message : '无法加载此版本')
+      })
+    return () => ctrl.abort()
+  }, [id, revision])
+  if (error)
+    return (
+      <div className="overlay" role="alert">
+        <CircleDashed />
+        <b>无法预览 v{revision}</b>
+        <pre>{error}</pre>
+      </div>
+    )
+  return (
+    <>
+      {bundle && <Preview bundle={bundle} id={id} temporary ready={() => setReady(true)} fail={setError} />}
+      {!ready && (
+        <div className="overlay">
+          <Loading text={'正在加载 v' + revision} />
+        </div>
+      )}
+    </>
+  )
 }
 export function FileIcon({ path }: { path: string }) {
   return path.endsWith('css') ? (
@@ -94,6 +133,7 @@ export function CodePanel({
   const [loading, setLoading] = useState(false)
   const [issue, setIssue] = useState('')
   if (!opened && !visible) return null
+  const parentRevision = p.versions.find((v) => v.revision === p.revision)?.parentRevision ?? 0
   async function toggle() {
     if (compare) {
       if (!Object.hasOwn(files, current)) select('App.tsx')
@@ -106,7 +146,7 @@ export function CodePanel({
     }
     setLoading(true)
     try {
-      setCompare(await api<Files>(endpoint(p.id) + '/version/' + (p.revision - 1)))
+      setCompare(await api<Files>(endpoint(p.id) + '/version/' + parentRevision))
     } catch (e) {
       setIssue((e as Error).message)
     } finally {
@@ -122,7 +162,7 @@ export function CodePanel({
         <span className="code-current">
           <FileIcon path={active} />
           <span title={active}>{active}</span>
-          {compare && <small>对比 {dirty ? '已保存版本' : 'v' + (p.revision - 1)}</small>}
+          {compare && <small>对比 {dirty ? '已保存版本' : 'v' + parentRevision}</small>}
         </span>
         <select aria-label="选择源码文件" value={active} onChange={(e) => select(e.target.value)}>
           {paths.map((k) => (
@@ -130,7 +170,7 @@ export function CodePanel({
           ))}
         </select>
         <div className="grow" />
-        {(dirty || p.revision > 1) && (
+        {(dirty || parentRevision > 0) && (
           <button title={compare ? '返回编辑' : '查看差异'} disabled={busy || loading} onClick={toggle}>
             <Columns2 />
             {compare ? '返回编辑' : '查看差异'}

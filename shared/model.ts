@@ -17,7 +17,7 @@ export const mode = z.enum(['example', 'manual', 'model', 'restore', 'local'])
 export const aspectRatioSchema = z.enum(['16:9', '9:16', '4:3', '3:4'])
 export type AspectRatio = z.infer<typeof aspectRatioSchema>
 export const defaultAspectRatio: AspectRatio = '9:16'
-export const maxVersionActions = 48
+export const maxVersionActions = 1024
 const replySchema = z.object({
   question: z.string().max(500),
   answer: z.string().min(1).max(4000),
@@ -35,6 +35,7 @@ export const commitSchema = z.object({
   actions: z.array(z.string().max(240)).max(maxVersionActions).default([]),
 })
 export const generateSchema = z.object({
+  runId: z.string().uuid().optional(),
   revision: z.number().int().nonnegative(),
   aspectRatio: aspectRatioSchema.nullable().optional(),
   prompt: z.string().trim().min(1).max(4000),
@@ -52,11 +53,12 @@ export type AgentCheck = { type: 'check'; id: string; kind: 'build' | 'preview';
 export type PausedTask = {
   skills?: SkillChoice[]
   id: string
-  reason: 'ask' | 'stalled' | 'time' | 'budget'
+  reason: 'ask' | 'stalled' | 'time' | 'budget' | 'error'
   message: string
   request: string
   replies?: TaskReply[]
   recentSteps?: string[]
+  usage?: AgentUsage
   plan: string[]
   expires: number
 }
@@ -126,8 +128,24 @@ export type ProjectRef = {
   updated: string
   aspectRatio: AspectRatio | null
 }
-export type Version = Omit<z.infer<typeof commitSchema>, 'files' | 'title'> & { created: string }
-export type Project = ProjectRef & { versions: Version[]; files: Files; paused?: PausedTask }
+export type Version = Omit<z.infer<typeof commitSchema>, 'files' | 'title'> & {
+  created: string
+  parentRevision: number
+}
+export type VersionInfo = Pick<Version, 'revision' | 'parentRevision' | 'mode' | 'created' | 'request'>
+// 对话只记录顺序和引用，避免重复传输每轮的补充消息和工具记录。
+export type ConversationEntry = { kind: 'version'; revision: number } | { kind: 'stopped'; id: string }
+export type Project = ProjectRef & {
+  // 版本按编号倒序，当前版本由 revision 指定。项目对话按实际发生顺序排列。
+  versionHistory: VersionInfo[]
+  versions: Version[]
+  conversation: ConversationEntry[]
+  files: Files
+  paused?: PausedTask
+  active?: ActiveTask
+  stopped?: StoppedTask[]
+}
+export type StoppedTask = Pick<ActiveTask, 'id' | 'request' | 'replies' | 'actions'> & { revision: number }
 export type Draft = {
   title?: string
   files: Files
@@ -137,11 +155,34 @@ export type Draft = {
 }
 export type Row = { id: string; collection: string; body: Record<string, unknown>; created: string }
 export type Generation = z.infer<typeof generateSchema>
-export type AgentUpdate = { type: 'step' | 'progress'; text: string } | { type: 'plan'; steps: string[] }
+export type AgentUsage = { type: 'usage'; rounds: number }
+export type ActiveTask = {
+  id: string
+  request: string
+  replies: TaskReply[]
+  actions: string[]
+  progress: string
+  usage?: AgentUsage
+}
+export type AgentUpdate =
+  | { type: 'step' | 'progress'; text: string }
+  | { type: 'plan'; steps: string[] }
+  | AgentUsage
+  | { type: 'snapshot'; task: ActiveTask }
 export type EventData =
   | AgentUpdate
   | AgentCheck
   | { type: 'paused'; paused: PausedTask }
   | { type: 'error'; text: string }
   | { type: 'result'; draft: Draft }
-export type Boot = { projects: ProjectRef[]; model: string | null; store: string; player: Player }
+  | { type: 'sync' }
+  | { type: 'stopped'; task?: StoppedTask }
+export type Boot = {
+  projects: ProjectRef[]
+  runningProjectId?: string
+  model: string | null
+  reasoningEffort?: 'high'
+  store: string
+  player: Player
+  continuous?: boolean
+}

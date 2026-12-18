@@ -6,7 +6,17 @@ import { Pool } from 'pg'
 import { randomUUID } from 'node:crypto'
 import { mkdirSync, readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
-import type { ProjectRef, Project, Version, Files, Row, Mutation, commitSchema } from '../shared/model'
+import type {
+  ProjectRef,
+  Project,
+  Version,
+  ConversationEntry,
+  Files,
+  Row,
+  Mutation,
+  StoppedTask,
+  commitSchema,
+} from '../shared/model'
 import type { z } from 'zod'
 import { gameStore } from './games'
 import { skillStore } from './skills'
@@ -47,6 +57,15 @@ export async function openStorage(
       sql`SELECT ${ref} FROM forma_projects WHERE owner_key=${owner} ORDER BY updated DESC`,
     )
   }
+  async function emptyProjects(owner: string) {
+    // 旧工作区可能已积累多个空白项目。仅返回没有任何版本、停止记录或存档的未命名项目。
+    return query<ProjectRef>(sql`SELECT ${ref} FROM forma_projects p
+      WHERE owner_key=${owner} AND revision=0 AND name=${example('blank').name}
+      AND NOT EXISTS (SELECT 1 FROM forma_versions v WHERE v.project_id=p.id)
+      AND NOT EXISTS (SELECT 1 FROM forma_stopped_tasks s WHERE s.project_id=p.id)
+      AND NOT EXISTS (SELECT 1 FROM forma_records r WHERE r.project_id=p.id)
+      ORDER BY updated DESC, id DESC`)
+  }
   async function find(owner: string, id: string) {
     const [p] = await query<ProjectRef>(
       sql`SELECT ${ref} FROM forma_projects WHERE owner_key=${owner} AND id=${id}`,
@@ -62,10 +81,53 @@ export async function openStorage(
     return file.files
   }
   async function detail(p: ProjectRef): Promise<Project> {
-    const versions =
-      await query<Version>(sql`SELECT revision,request,replies,summary,mode,actions,created FROM forma_versions
-      WHERE project_id=${p.id} AND revision<=${p.revision} ORDER BY revision DESC LIMIT 50`)
-    return { ...p, versions, files: p.revision ? await snapshot(p, p.revision) : {} }
+    // 在同一个数据库快照内取出项目的全部对话，不读取其它版本的源码。
+    type Turn = (Version & { kind: 'version' }) | (StoppedTask & { kind: 'stopped' })
+    const rows = await query<Turn>(sql`
+      SELECT 'version' AS kind,NULL::text AS id,revision,request,replies,summary,mode,actions,created,
+        COALESCE(parent_revision,revision-1) AS "parentRevision",chat_order
+      FROM forma_versions WHERE project_id=${p.id}
+      UNION ALL
+      SELECT 'stopped',run_id,revision,request,replies,NULL,NULL,actions,created,NULL,chat_order
+      FROM forma_stopped_tasks WHERE project_id=${p.id}
+      ORDER BY chat_order NULLS FIRST,created,revision,id NULLS FIRST`)
+    const versions: Version[] = []
+    const stopped: StoppedTask[] = []
+    const conversation: ConversationEntry[] = []
+    for (const row of rows) {
+      if (row.kind === 'stopped') {
+        const { id, revision, request, replies, actions } = row
+        stopped.push({ id, revision, request, replies, actions })
+        conversation.push({ kind: 'stopped', id })
+      } else {
+        const { revision, request, replies, summary, mode, actions, created } = row
+        // 兼容旧版工作台的恢复副本，差异对比使用被复制的版本。
+        const original = mode === 'restore' ? Number(/^恢复至 v(\d+)$/.exec(request)?.[1]) : 0
+        const parentRevision = original > 0 && original < revision ? original : row.parentRevision
+        versions.push({ revision, parentRevision, request, replies, summary, mode, actions, created })
+        conversation.push({ kind: 'version', revision })
+      }
+    }
+    versions.sort((a, b) => b.revision - a.revision)
+    return {
+      ...p,
+      versionHistory: versions.map(({ revision, parentRevision, request, mode, created }) => ({
+        revision,
+        parentRevision,
+        request,
+        mode,
+        created,
+      })),
+      versions,
+      stopped,
+      conversation,
+      files: p.revision ? await snapshot(p, p.revision) : {},
+    }
+  }
+  async function recordStop(p: ProjectRef, task: StoppedTask) {
+    await query(sql`INSERT INTO forma_stopped_tasks(project_id,run_id,revision,request,replies,actions)
+      VALUES(${p.id},${task.id},${p.revision},${task.request},${JSON.stringify(task.replies)}::jsonb,${JSON.stringify(task.actions)}::jsonb)
+      ON CONFLICT (project_id,run_id) DO NOTHING`)
   }
   async function create(owner: string, kind: Template, ratio: AspectRatio | null = null) {
     if (kind === 'blank' || gameTemplate.safeParse(kind).success) ratio ??= defaultAspectRatio
@@ -75,8 +137,8 @@ export async function openStorage(
       INSERT INTO forma_projects(id,owner_key,name,revision,aspect_ratio)
       VALUES(${id},${owner},${start.name},${kind === 'blank' ? 0 : 1},${ratio}) RETURNING ${ref}
     ), new_version AS (
-      INSERT INTO forma_versions(project_id,revision,request,summary,files,mode,actions)
-      SELECT id,revision,${start.prompt},${start.summary},${JSON.stringify(start.files)}::jsonb,'example','[]'::jsonb
+      INSERT INTO forma_versions(project_id,revision,parent_revision,request,summary,files,mode,actions)
+      SELECT id,revision,0,${start.prompt},${start.summary},${JSON.stringify(start.files)}::jsonb,'example','[]'::jsonb
       FROM new_project WHERE revision=1
     ), seed AS (
       INSERT INTO forma_records(id,project_id,collection,body)
@@ -95,15 +157,18 @@ export async function openStorage(
     return next
   }
   async function save(p: ProjectRef, value: z.infer<typeof commitSchema>) {
+    if (value.mode === 'restore') throw new ClientError('历史版本仅供预览，请刷新工作台。', 409)
+    if (p.revision !== value.revision) throw new ClientError('项目已经在别处更新，请刷新后继续。', 409)
     if (!p.revision && !p.aspectRatio) throw new ClientError('请先选择游戏比例。')
     if (value.aspectRatio !== undefined && value.aspectRatio !== p.aspectRatio)
       throw new ClientError('画面比例已更新，请刷新后再保存。', 409)
     const [next] = await query<ProjectRef>(sql`WITH changed AS (
-      UPDATE forma_projects SET revision=revision+1,updated=now(),name=${p.revision === 0 && value.title ? value.title : p.name}
+      UPDATE forma_projects SET revision=(SELECT COALESCE(MAX(revision),0)+1 FROM forma_versions WHERE project_id=${p.id}),
+      updated=now(),name=${p.revision === 0 && value.title ? value.title : p.name}
       WHERE id=${p.id} AND revision=${value.revision} AND aspect_ratio IS NOT DISTINCT FROM ${p.aspectRatio} RETURNING ${ref}
     ), saved AS (
-      INSERT INTO forma_versions(project_id,revision,request,replies,summary,files,mode,actions)
-      SELECT id,revision,${value.request},${JSON.stringify(value.replies ?? [])}::jsonb,${value.summary},${JSON.stringify(value.files)}::jsonb,${value.mode},${JSON.stringify(value.actions)}::jsonb
+      INSERT INTO forma_versions(project_id,revision,parent_revision,request,replies,summary,files,mode,actions)
+      SELECT id,revision,${value.revision},${value.request},${JSON.stringify(value.replies ?? [])}::jsonb,${value.summary},${JSON.stringify(value.files)}::jsonb,${value.mode},${JSON.stringify(value.actions)}::jsonb
       FROM changed
     ) SELECT * FROM changed`)
     if (!next) throw new ClientError('项目已经在别处更新，请刷新后继续。', 409)
@@ -156,6 +221,7 @@ export async function openStorage(
     games: gameStore(query),
     skills: skillStore(query),
     list,
+    emptyProjects,
     find,
     detail,
     snapshot,
@@ -163,6 +229,7 @@ export async function openStorage(
     setRatio,
     save,
     records,
+    recordStop,
     mutate,
     kind: url ? 'PostgreSQL' : 'PGlite',
     rename: async (p: ProjectRef, name: string) =>

@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto'
-import type { AgentCheck, PausedTask, ProjectRef } from '../shared/model'
+import type { AgentCheck, AgentUsage, PausedTask, ProjectRef } from '../shared/model'
 import { AgentTask } from './agent-context'
 import { Pause, type Check } from './agent-tools'
 import { config } from './model-config'
@@ -27,7 +27,7 @@ export class AgentSessions {
     }
     return entry.info
   }
-  pause(key: string, task: AgentTask, reason: Pause, recentSteps: string[] = []) {
+  pause(key: string, task: AgentTask, reason: Pause, recentSteps: string[] = [], usage?: AgentUsage) {
     this.discard(key)
     const info: PausedTask = {
       skills: task.skills.map(({ id, revision, name }) => ({ id, revision, name })),
@@ -37,6 +37,7 @@ export class AgentSessions {
       request: task.request,
       replies: [...task.replies],
       recentSteps,
+      usage,
       plan: task.plan,
       expires: Date.now() + config.checkpointMs,
     }

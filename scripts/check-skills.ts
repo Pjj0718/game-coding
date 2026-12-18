@@ -271,6 +271,8 @@ async function exercise(db: Storage, s: Result, index: number) {
     aspectRatio: '9:16',
     files: { 'App.tsx': platform ? platformSource : source },
     versions: [],
+    versionHistory: [],
+    conversation: [],
   }
   const task = new AgentTask(project, s.prompt, library)
   s.manualLoaded = task.skills.filter((t) => t.mode === 'manual').map((t) => t.id)
@@ -302,7 +304,8 @@ async function exercise(db: Storage, s: Result, index: number) {
     assert.equal(body.model, config.id)
     assert.equal(body.max_tokens, config.maxOutputTokens)
     assert.equal(body.thinking?.type, config.thinking)
-    assert.equal(body.temperature, config.temperature)
+    assert.equal(body.reasoning_effort, config.reasoningEffort)
+    assert(!('temperature' in body))
     assert(body.stream && body.stream_options.include_usage)
     const ctx = JSON.parse(body.messages[1].content)
     assert.equal(ctx.request, s.prompt)

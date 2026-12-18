@@ -1,14 +1,25 @@
 import { useState, useRef, useEffect, useEffectEvent } from 'react'
 import type { SkillChoice } from '../shared/skills'
 import { create } from 'zustand'
-import type { Project, ProjectRef, Boot, Files, Draft, Player, TaskReply } from '../shared/model'
-import { defaultAspectRatio, filesSchema, maxVersionActions, type AspectRatio } from '../shared/model'
+import type {
+  Project,
+  ProjectRef,
+  Boot,
+  Files,
+  Draft,
+  Player,
+  TaskReply,
+  AgentUsage,
+  ActiveTask,
+} from '../shared/model'
+import { filesSchema, maxVersionActions, type AspectRatio } from '../shared/model'
 import { endpoint, api, stream } from './http'
 import { compile, type Bundle } from './compiler'
 import { probe } from './sandbox'
+import { readComposer, writeComposer } from './composerDraft'
 
 type Tab = 'preview' | 'code' | 'data'
-type Modal = 'new' | 'history' | 'rename' | 'delete' | 'projects' | 'publish' | null
+type Modal = 'new' | 'history' | 'projects' | 'publish' | null
 type View = {
   tab: Tab
   modal: Modal
@@ -28,10 +39,11 @@ export const useView = create<View>((set) => ({
   bits: set,
 }))
 type Job = {
+  runId?: string
   label: string
+  usage?: AgentUsage
   replies: TaskReply[]
-  steps: string[]
-  plan: string[]
+  actions: string[]
   progress: string
   saving?: boolean
 }
@@ -64,7 +76,9 @@ export function useStudio() {
   const [p, setProject] = useState<Project>()
   const [draft, setDraft] = useState<Files>()
   const [bundle, setBundle] = useState<Bundle>()
+  const [previewRevision, setPreviewRevision] = useState<number>()
   const [job, setJob] = useState<Job>()
+  const [interrupted, setInterrupted] = useState<ActiveTask>()
   const [switching, setSwitching] = useState(false)
   const [reload, setReload] = useState(0)
   const [ready, setReady] = useState(false)
@@ -76,10 +90,43 @@ export function useStudio() {
   const [prompt, setPrompt] = useState('')
   const [selectedSkills, setSelectedSkills] = useState<SkillChoice[]>([])
   const [editorKey, setEditorKey] = useState(0)
-  const ctrl = useRef<AbortController | null>(null)
+  const viewer = useRef<{ stop: () => void; detach: () => void } | null>(null)
   const bits = useView((s) => s.bits)
   const dirty = !!draft && JSON.stringify(draft) !== JSON.stringify(p?.files)
   const busy = !!job || switching
+  // 带编号的 AI 任务由服务端提交，切换页面只需断开进度订阅。手动保存仍依赖当前页面。
+  const navigationLocked = switching || (!!job && !job.runId)
+  const runningProjectId = boot?.runningProjectId
+  const backgroundProject =
+    runningProjectId !== p?.id ? boot?.projects.find((item) => item.id === runningProjectId) : undefined
+  // 在首页或其他项目中也同步后台任务的结束状态。
+  useEffect(() => {
+    if (!runningProjectId || p?.id === runningProjectId || busy) return
+    const ctrl = new AbortController()
+    const refresh = async () => {
+      if (document.hidden) return
+      try {
+        const info = await api<Boot>('/api/boot', undefined, ctrl.signal)
+        if (!ctrl.signal.aborted && info.runningProjectId !== runningProjectId)
+          setBoot(
+            (current) =>
+              current && { ...current, projects: info.projects, runningProjectId: info.runningProjectId },
+          )
+      } catch {
+        // 下一次检查时恢复，网络波动不影响后台任务。
+      }
+    }
+    const timer = setInterval(refresh, 5000)
+    document.addEventListener('visibilitychange', refresh)
+    return () => {
+      ctrl.abort()
+      clearInterval(timer)
+      document.removeEventListener('visibilitychange', refresh)
+    }
+  }, [runningProjectId, p?.id, busy])
+  useEffect(() => {
+    if (p && !busy) writeComposer(p, { text: prompt, pending: interrupted })
+  }, [p, busy, prompt, interrupted])
   useEffect(() => {
     if (!toast) return
     const timeout = setTimeout(() => setToast(''), 2800)
@@ -87,7 +134,7 @@ export function useStudio() {
   }, [toast])
   useEffect(() => {
     const block = (e: BeforeUnloadEvent) => {
-      if (dirty || job) {
+      if (dirty || (job && !job.runId)) {
         e.preventDefault()
         e.returnValue = ''
       }
@@ -97,12 +144,15 @@ export function useStudio() {
   }, [dirty, job])
 
   function accept(next: Project) {
+    setPreviewRevision(undefined)
+    setInterrupted(undefined)
     setProject(next)
     const { id, name, revision, updated, aspectRatio } = next
     setBoot((b) =>
       b
         ? {
             ...b,
+            runningProjectId: b.runningProjectId === id ? undefined : b.runningProjectId,
             projects: [
               { id, name, revision, updated, aspectRatio },
               ...b.projects.filter((item) => item.id !== id),
@@ -114,33 +164,47 @@ export function useStudio() {
     setError('')
     setFailure('')
   }
-  async function open(id: string, info?: Boot) {
-    const next = await api<Project>(endpoint(id) + '/view')
-    if (info) setBoot(info)
-    setProjectURL(id, !!projectInURL())
-    accept(next)
+  async function previewProject(next: Project) {
     setBundle(undefined)
     setReady(false)
-    setPrompt('')
+    if (!next.revision) return
+    try {
+      setBundle(await compile(next.files))
+    } catch (e) {
+      setFailure(message(e))
+    }
+  }
+  async function open(id: string, info?: Boot) {
+    const { active, ...next } = await api<Project>(endpoint(id) + '/view')
+    // 目标加载失败时保留原项目和订阅。成功后才交接，切换项目也保留浏览器历史。
+    viewer.current?.detach()
+    let cached = !active ? readComposer(next) : undefined
+    if (next.stopped?.some((item) => item.id === cached?.pending?.id)) cached = undefined
+    const pending = !next.paused ? cached?.pending : undefined
+    if (info) setBoot(info)
+    setProjectURL(id, !!info)
+    accept(next)
+    setInterrupted(pending)
+    // 补充请求刚发出就刷新时，原暂停编号仍在表示服务端还没有接收这条补充。
+    const received = next.paused && cached?.pending && next.paused.id !== cached.resumeId
+    setPrompt(received ? '' : (cached?.text ?? ''))
     setSelectedSkills([])
     bits({
       tab: 'preview',
       path: 'App.tsx',
       modal: null,
       phone: false,
-      chat: !next.revision || !!next.paused,
+      chat: !next.revision || !!next.paused || !!active || !!pending || !!cached?.text,
       expanded: false,
     })
-    if (next.revision) {
-      try {
-        setBundle(await compile(next.files))
-      } catch (e) {
-        setFailure(message(e))
-      }
-    }
+    await previewProject(next)
+    if (active) void run(next, active.request, { attach: active })
     return next
   }
   function showHome(replace = false) {
+    viewer.current?.detach()
+    setPreviewRevision(undefined)
+    setInterrupted(undefined)
     setProjectURL(null, replace)
     setProject(undefined)
     setDraft(undefined)
@@ -169,12 +233,13 @@ export function useStudio() {
       setSwitching(false)
     }
   }
-  function remain() {
-    if (busy) return false
+  function canLeave() {
+    if (navigationLocked) return false
     return !dirty || window.confirm('放弃未保存的源码修改？')
   }
   const onNavigate = useEffectEvent(() => {
-    if (!remain()) {
+    if (projectInURL() === p?.id) return
+    if (!canLeave()) {
       setProjectURL(p?.id ?? null)
       return
     }
@@ -189,10 +254,10 @@ export function useStudio() {
   }, [])
   function home() {
     // Embedded previews can have their own history entries.
-    if (remain()) showHome()
+    if (canLeave()) showHome()
   }
   async function action(fn: () => Promise<void>) {
-    if (busy) return
+    if (switching) return
     setSwitching(true)
     try {
       await fn()
@@ -203,20 +268,30 @@ export function useStudio() {
     }
   }
   const pick = (id: string) =>
-    remain() &&
+    canLeave() &&
     action(async () => {
       await open(id)
     })
-  async function make(
-    request = '',
-    aspectRatio: AspectRatio = defaultAspectRatio,
-    skills: SkillChoice[] = [],
-  ) {
-    if (!remain()) return
+  async function make(request = '', aspectRatio?: AspectRatio, skills: SkillChoice[] = []) {
+    if ((request.trim() && runningProjectId) || !canLeave()) return
     await action(async () => {
-      const created = await api<ProjectRef>('/api/projects', { template: 'blank', aspectRatio })
-      const next = await open(created.id)
-      if (request.trim()) await generate(next, request.trim(), skills)
+      // 只发送需避开的项目编号，未提交的文字留在当前标签页。
+      const draftIds = boot?.projects
+        .filter((q) => {
+          if (q.revision) return false
+          const cached = readComposer(q)
+          return cached?.pending || cached?.text.trim() || (q.id === p?.id && (dirty || prompt.trim()))
+        })
+        .map((q) => q.id)
+      const project = await api<ProjectRef>('/api/projects', { template: 'blank', aspectRatio, draftIds })
+      const next = await open(project.id)
+      if (request.trim()) {
+        if (next.revision || next.stopped?.length || next.paused || viewer.current) {
+          setToast('项目已在其他页面使用，未自动发送新需求。')
+          return
+        }
+        void generate(next, request.trim(), skills)
+      }
     })
   }
   function applyRatio(id: string, aspectRatio: AspectRatio, updated: string) {
@@ -229,7 +304,7 @@ export function useStudio() {
     bits({ phone: false })
   }
   function chooseRatio(aspectRatio: AspectRatio) {
-    if (!p || p.revision || p.aspectRatio === aspectRatio) return
+    if (!p || busy || p.revision || p.aspectRatio === aspectRatio) return
     return action(async () => {
       const ref = await api<ProjectRef>(endpoint(p.id) + '/ratio', {
         aspectRatio,
@@ -239,78 +314,113 @@ export function useStudio() {
       applyRatio(ref.id, aspectRatio, ref.updated)
     })
   }
-  function rename(name: string) {
-    if (!p || !name.trim()) return
-    return action(async () => {
-      await api(endpoint(p.id) + '/rename', { name: name.trim() })
-      setProject({ ...p, name: name.trim() })
-      setBoot(
-        (b) =>
-          b && {
-            ...b,
-            projects: b.projects.map((item) => (item.id === p.id ? { ...item, name: name.trim() } : item)),
-          },
-      )
-      bits({ modal: null })
-    })
+  async function rename(id: string, name: string) {
+    await api(endpoint(id) + '/rename', { name })
+    setProject((current) => (current?.id === id ? { ...current, name } : current))
+    setBoot(
+      (b) =>
+        b && {
+          ...b,
+          projects: b.projects.map((item) => (item.id === id ? { ...item, name } : item)),
+        },
+    )
   }
-  async function remove() {
-    if (!p || busy) return
-    setSwitching(true)
-    try {
-      await api(endpoint(p.id) + '/delete', {})
-      setBoot(undefined)
-      setProject(undefined)
-      setDraft(undefined)
-      setBundle(undefined)
-      setError('')
-      bits({ modal: null })
-      setToast('已删除「' + p.name + '」')
-      await load(true)
-    } catch (e) {
-      setToast(message(e))
-    } finally {
-      setSwitching(false)
+  async function remove(project: ProjectRef) {
+    await api(endpoint(project.id) + '/delete', {})
+    writeComposer(project)
+    // 只有正在编辑的项目被删除时，才离开编辑器并加载下一项。
+    if (project.id !== projectInURL()) {
+      setBoot((b) => b && { ...b, projects: b.projects.filter((item) => item.id !== project.id) })
+      return
     }
+    setBoot(undefined)
+    setProject(undefined)
+    setDraft(undefined)
+    setBundle(undefined)
+    setError('')
+    bits({ modal: null })
+    setToast('已删除「' + project.name + '」')
+    await load(true)
   }
   async function run(
     project: Project,
     label: string,
     {
       manual,
-      restore,
       reply,
       skills = [],
-    }: { manual?: Files; restore?: number; reply?: string; skills?: SkillChoice[] },
+      attach,
+    }: { manual?: Files; reply?: string; skills?: SkillChoice[]; attach?: ActiveTask },
   ) {
-    if (ctrl.current) return
+    if (viewer.current) return
     const abort = new AbortController()
-    ctrl.current = abort
     const { signal } = abort
     const paused = reply !== undefined ? project.paused : undefined
-    const replies = [...(paused?.replies ?? [])]
+    const replies = [...(attach?.replies ?? paused?.replies ?? [])]
     if (reply) replies.push({ question: paused?.reason === 'ask' ? paused.message : '', answer: reply })
-    const steps: string[] = []
-    let plan: string[] = []
-    const step = (text: string) => {
-      steps.push(text)
-      setJob({ label, replies, plan, steps: [...steps], progress: '' })
+    const runId = manual ? undefined : (attach?.id ?? crypto.randomUUID())
+    // 在首次快照到达之前也能点停止。等后端确认任务编号后再取消，避免先停止后启动。
+    let connected = !!attach
+    let stopRequested = false
+    let stopping = false
+    const requestStop = async () => {
+      stopRequested = true
+      if (!connected || stopping) return
+      stopping = true
+      try {
+        await api(endpoint(project.id) + '/stop', { id: runId })
+      } catch (e) {
+        stopping = false
+        if (viewer.current === session) setError('未能确认停止，请刷新查看任务。' + message(e))
+      }
     }
-    const progress = (text: string) => setJob({ label, replies, plan, steps: [...steps], progress: text })
+    let steps: string[] = [...(attach?.actions ?? paused?.recentSteps ?? [])]
+    let usage: AgentUsage | undefined = attach?.usage
+    let latest = attach?.progress ?? '正在准备…'
+    const taskState = (): ActiveTask => ({
+      id: runId!,
+      request: label,
+      replies,
+      actions: steps,
+      progress: latest,
+      usage,
+    })
+    const inputText = attach?.replies.at(-1)?.answer ?? (reply || label)
+    const remember = () => {
+      if (runId)
+        writeComposer(project, { text: reply ?? inputText, pending: taskState(), resumeId: paused?.id })
+    }
+    const session = {
+      stop: runId ? requestStop : () => abort.abort(),
+      detach() {
+        remember()
+        window.removeEventListener('pagehide', remember)
+        viewer.current = null
+        setJob(undefined)
+        // 刚发送就离开时先等服务器确认接收，否则可能连同生成请求一起取消。
+        if (connected) abort.abort()
+      },
+    }
+    viewer.current = session
+    if (runId) setBoot((b) => b && { ...b, runningProjectId: project.id })
+    const progress = (text: string) => {
+      latest = text
+      setJob({ runId, label, replies, usage, actions: steps, progress: text })
+    }
+    const step = (text: string) => {
+      steps = [...steps, text].slice(-maxVersionActions)
+      progress(text)
+    }
+    setInterrupted(undefined)
+    remember()
+    window.addEventListener('pagehide', remember)
     setError('')
-    progress('正在准备…')
+    progress(attach ? '正在重新连接原任务…' : latest)
     bits({ modal: null })
     try {
       let checked: { files: string; bundle: Bundle } | undefined
       let next: Draft
-      if (restore !== undefined) {
-        step('读取 v' + restore + ' 的源码快照')
-        next = {
-          mode: 'restore',
-          summary: '已恢复至 v' + restore + ' 的源码，现有应用数据已保留。',
-          files: await api<Files>(endpoint(project.id) + '/version/' + restore),
-        }
-      } else if (manual) {
+      if (manual) {
         next = { mode: 'manual', summary: '手动编辑已保存，预览已更新。', files: manual }
         step('检查源码修改')
       } else {
@@ -318,6 +428,7 @@ export function useStudio() {
         const result = await stream(
           project.id,
           {
+            runId,
             prompt: paused ? reply || '继续' : label,
             revision: project.revision,
             aspectRatio: project.aspectRatio,
@@ -328,10 +439,19 @@ export function useStudio() {
           },
           signal,
           (e) => {
-            if (e.type === 'plan') {
-              plan = e.steps
-              progress('更新计划')
-            } else if (e.type === 'step') step(e.text)
+            if (e.type === 'snapshot') {
+              connected = true
+              if (stopRequested) void requestStop()
+              if (viewer.current !== session) return abort.abort()
+              steps = e.task.actions
+              usage = e.task.usage
+              progress(e.task.progress)
+            } else if (viewer.current !== session) return
+            else if (e.type === 'usage') {
+              usage = e
+              setJob((prev) => prev && { ...prev, usage: e })
+            } else if (e.type === 'plan') progress('更新计划 · ' + e.steps.length + ' 步')
+            else if (e.type === 'step') step(e.text)
             else progress(e.text)
           },
           async ({ files, kind }) => {
@@ -344,9 +464,61 @@ export function useStudio() {
               checked = { files: JSON.stringify(parsed), bundle: built }
             }
           },
+          attach?.id,
         )
+        if (viewer.current !== session) return
         signal.throwIfAborted()
+        if ('stopped' in result) {
+          const stopped = result.stopped.task
+          if (stopped) {
+            writeComposer(project)
+            setProject((prev) => {
+              if (!prev || prev.stopped?.some((item) => item.id === stopped.id)) return prev
+              return {
+                ...prev,
+                stopped: [...(prev.stopped ?? []), stopped],
+                conversation: [...prev.conversation, { kind: 'stopped', id: stopped.id }],
+              }
+            })
+          } else {
+            setPrompt(inputText)
+            setInterrupted(taskState())
+          }
+          setToast('已停止，之前的版本仍可使用')
+          return
+        }
+        if ('sync' in result) {
+          const fresh = await api<Project>(endpoint(project.id) + '/view', undefined, signal)
+          signal.throwIfAborted()
+          const stopped = fresh.stopped?.some((item) => item.id === runId)
+          if (fresh.revision === project.revision && !fresh.paused && !stopped)
+            throw Error('原任务已结束，未保存新版本。输入已恢复。')
+          writeComposer(project)
+          accept(fresh)
+          setSelectedSkills([])
+          if (fresh.paused || stopped) {
+            bits({ expanded: false, chat: true })
+            return
+          }
+          setReady(false)
+          const preview = checked as { files: string; bundle: Bundle } | undefined
+          try {
+            const built =
+              preview && preview.files === JSON.stringify(fresh.files)
+                ? preview.bundle
+                : await compile(fresh.files)
+            signal.throwIfAborted()
+            setBundle(built)
+          } catch (error) {
+            signal.throwIfAborted()
+            setBundle(undefined)
+            setFailure(message(error))
+          }
+          bits({ tab: 'preview', path: 'App.tsx', chat: false })
+          return
+        }
         if ('paused' in result) {
+          writeComposer(project)
           setSelectedSkills([])
           setProject({ ...project, paused: result.paused })
           bits({ expanded: false, chat: true })
@@ -367,8 +539,8 @@ export function useStudio() {
         await probe(built, project.id, signal, project.aspectRatio)
       }
       signal.throwIfAborted()
-      steps.push('预检通过，保存版本')
-      setJob({ label, replies, plan, steps: [...steps], progress: '正在保存…', saving: true })
+      steps = [...steps, '预检通过，保存版本']
+      setJob({ label, replies, usage, actions: steps, progress: '正在保存…', saving: true })
       const saved = await api<Project>(endpoint(project.id) + '/save', {
         ...next,
         actions: savedActions(steps),
@@ -377,28 +549,34 @@ export function useStudio() {
         aspectRatio: project.aspectRatio,
       })
       accept(saved)
-      if (!manual && !restore) setSelectedSkills([])
+      if (!manual) setSelectedSkills([])
       setReady(false)
       setBundle(built)
-      if (saved.versions[0].mode === 'restore') setToast('已恢复源码，业务数据保持不变')
       bits({ tab: 'preview', path: 'App.tsx', chat: false })
     } catch (e) {
-      if (!manual && !restore) {
-        setPrompt(reply || label)
+      if (viewer.current !== session) return
+      if (!manual) {
+        setPrompt(inputText)
+        if (!signal.aborted && runId) setInterrupted(taskState())
         setSelectedSkills(skills)
       }
       if (signal.aborted) setToast('已停止，之前的版本仍可使用')
-      else {
-        setError(message(e))
-        if (restore) setToast('恢复失败，已保留当前版本')
-      }
+      else setError(message(e))
     } finally {
-      ctrl.current = null
-      setJob(undefined)
+      window.removeEventListener('pagehide', remember)
+      if (viewer.current === session) {
+        viewer.current = null
+        setJob(undefined)
+        if (runId)
+          setBoot((b) => (b?.runningProjectId === project.id ? { ...b, runningProjectId: undefined } : b))
+      }
     }
   }
+  function stop() {
+    viewer.current?.stop()
+  }
   async function generate(project = p, text = prompt.trim(), skills = selectedSkills) {
-    if (!project || !text || ctrl.current) return
+    if (!project || !text || viewer.current) return
     setPrompt('')
     bits({ chat: true })
     await run(project, text, { skills })
@@ -415,6 +593,10 @@ export function useStudio() {
   }
   function submit() {
     if (!p || busy || !boot?.model) return
+    if (backgroundProject) {
+      setToast('「' + backgroundProject.name + '」仍在生成，完成后即可发送。')
+      return
+    }
     if (dirty) {
       setToast('请先保存或撤销源码修改')
       bits({ tab: 'code', chat: false })
@@ -427,10 +609,16 @@ export function useStudio() {
       void run(p, p.paused.request, { reply: prompt.trim() })
     } else void generate()
   }
-  function restore(rev: number) {
-    if (p && remain()) void run(p, '恢复至 v' + rev, { restore: rev })
+  function previewVersion(revision: number) {
+    if (!p) return
+    setPreviewRevision(revision === p.revision ? undefined : revision)
+    bits({ modal: null, tab: 'preview', chat: false })
   }
   function refresh() {
+    if (previewRevision && useView.getState().tab === 'preview') {
+      setReload((v) => v + 1)
+      return
+    }
     setEpoch((v) => v + 1)
     setReload((v) => v + 1)
     setFailure('')
@@ -444,8 +632,12 @@ export function useStudio() {
     boot,
     p,
     job,
+    interrupted,
+    dismissInterrupted: () => setInterrupted(undefined),
     dirty,
     busy,
+    navigationLocked,
+    backgroundProject,
     error,
     toast,
     ready,
@@ -467,7 +659,8 @@ export function useStudio() {
     chooseRatio,
     applyRatio,
     discardTask,
-    restore,
+    previewRevision,
+    previewVersion,
     rename,
     remove,
     pick,
@@ -475,7 +668,7 @@ export function useStudio() {
     home,
     refresh,
     load,
-    stop: () => ctrl.current?.abort(),
+    stop,
     files: draft || p?.files || {},
     onReady: () => {
       setReady(true)

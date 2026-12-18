@@ -131,7 +131,8 @@ export default function Publish({ s }: { s: Studio }) {
             </>
           )}
           <p>
-            {aspectRatio && '画面比例 ' + aspectRatio + '，'}以「{s.boot?.player.nickname}
+            本次发布 v{p.revision}，{aspectRatio && '画面比例 ' + aspectRatio + '，'}以「
+            {s.boot?.player.nickname}
             」发布单人游戏，所有能访问本站的人都可以玩。每位玩家独立存档，试玩记录不会公开。
           </p>
           {reason && <p role="status">{reason}</p>}
