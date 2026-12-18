@@ -2,6 +2,8 @@ import type { ActiveTask, ProjectRef } from '../shared/model'
 
 export type ComposerDraft = {
   text: string
+  // 任务发送后的草稿与在途请求分开，生成新版本后也保留。
+  nextText?: string
   pending?: ActiveTask
   resumeId?: string
 }
@@ -17,6 +19,13 @@ export function readComposer(project: ProjectRef): ComposerDraft | undefined {
     if (!raw) return
     const draft = JSON.parse(raw)
     if (draft.revision === project.revision && typeof draft.text === 'string') return draft
+    if (
+      draft.revision < project.revision &&
+      draft.pending &&
+      typeof draft.nextText === 'string' &&
+      draft.nextText
+    )
+      return { text: draft.nextText }
     sessionStorage.removeItem(storageKey(project.id))
   } catch {
     // 浏览器禁用本地存储时仍然可以从服务端恢复正在运行的任务。

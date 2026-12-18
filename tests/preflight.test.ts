@@ -3,7 +3,7 @@ import { test } from 'node:test'
 import { projectCheck } from '../server/agent-check'
 import { openStorage } from '../server/storage'
 import { api } from '../server/api'
-import { reply, finish } from './fixture'
+import { reply, finish, isDecision, startExecution } from './fixture'
 import { randomUUID } from 'node:crypto'
 import { setTimeout as delay } from 'node:timers/promises'
 import type { Project } from '../shared/model'
@@ -57,6 +57,7 @@ test('关页后无人接管，后台依次修复编译和启动错误，再独�
   })
   const app = api(db, async (_url, init) => {
     await gate
+    if (isDecision(init)) return reply(startExecution)
     const body = JSON.parse(String(init?.body))
     const ctx = JSON.parse(body.messages[1].content)
     // 连续运行的空项目首轮只有创建文件和规划等工具，下一轮才能提交检查。

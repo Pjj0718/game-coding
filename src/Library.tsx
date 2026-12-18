@@ -161,7 +161,7 @@ export default function Library({
                     )}
                   </small>
                   <small className="gc-work-version">
-                    {p.revision ? 'v' + p.revision : '空白项目'} ·{' '}
+                    {p.revision ? 'v' + p.revision : p.hasConversation ? '已有对话' : '空白项目'} ·{' '}
                     {new Date(p.updated).toLocaleDateString('zh-CN')} 更新
                   </small>
                 </button>

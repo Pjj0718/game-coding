@@ -1,6 +1,41 @@
-import type { tools, selectionTools } from '../server/agent-tools'
+import type { tools, selectionTools, decisionTools } from '../server/agent-tools'
+import { AgentTask } from '../server/agent-context'
+import { generate } from '../server/agent'
 import { example } from '../server/templates'
-export type ScriptCall = [keyof typeof tools | keyof typeof selectionTools, Record<string, unknown>]
+export type ScriptCall = [
+  keyof typeof tools | keyof typeof selectionTools | keyof typeof decisionTools,
+  Record<string, unknown>,
+]
+
+// 原有的执行循环测试只计量执行阶段的重试、工具和预算。入口分流由 API 测试覆盖。
+export async function generateAfterDecision(
+  ...[p, input, signal, emit, transport, options]: Parameters<typeof generate>
+) {
+  const task = options?.task ?? new AgentTask(p, input.prompt)
+  task.phase = 'execute'
+  const result = await generate(p, input, signal, emit, transport, { ...options, task })
+  if (!('files' in result)) throw Error('预期得到代码草稿')
+  return result
+}
+export function isDecision(init?: RequestInit) {
+  return JSON.parse(String(init?.body)).tools?.some(
+    (t: { function: { name: string } }) => t.function.name === 'start_execution',
+  )
+}
+export const startExecution: ScriptCall = ['start_execution', {}]
+export function textReply(...parts: string[]) {
+  const chunks = [
+    { delta: { reasoning_content: 'private thoughts' }, finish_reason: null },
+    ...parts.map((content) => ({ delta: { content }, finish_reason: null })),
+    { delta: {}, finish_reason: 'stop' },
+  ]
+  return new Response(
+    chunks
+      .map((chunk) => 'data: ' + JSON.stringify({ choices: [{ index: 0, ...chunk }] }) + '\n\n')
+      .join('') + 'data: [DONE]\n\n',
+    { headers: { 'content-type': 'text/event-stream' } },
+  )
+}
 export function reply(...calls: ScriptCall[]) {
   const tool_calls = calls.map(([name, args], index) => ({
     index,
@@ -24,6 +59,7 @@ export const write: ScriptCall = ['write_file', { path: 'App.tsx', content: code
 
 // Exercise the real generator, tools and preflight with local, deterministic model responses.
 export const sampleModel: typeof fetch = async (_url, init) => {
+  if (isDecision(init)) return reply(startExecution)
   const body = JSON.parse(String(init?.body))
   if (body.model !== 'deepseek-flash') throw Error('Unexpected model')
   const { request, changes } = JSON.parse(body.messages[1].content)

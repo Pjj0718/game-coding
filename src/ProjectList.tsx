@@ -46,8 +46,12 @@ export default function ProjectList({ s }: { s: Studio }) {
                   <strong title={project.name}>{project.name}</strong>
                   <small>
                     {running && 'AI 执行中 · '}
-                    {project.revision ? 'v' + project.revision : '空白项目'} ·{' '}
-                    {new Date(project.updated).toLocaleString('zh-CN', { hour12: false })}
+                    {project.revision
+                      ? 'v' + project.revision
+                      : project.hasConversation
+                        ? '已有对话'
+                        : '空白项目'}{' '}
+                    · {new Date(project.updated).toLocaleString('zh-CN', { hour12: false })}
                   </small>
                 </span>
               </button>

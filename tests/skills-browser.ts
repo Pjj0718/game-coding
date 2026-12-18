@@ -5,7 +5,7 @@ import { serve } from '@hono/node-server'
 import { serveStatic } from '@hono/node-server/serve-static'
 import { api } from '../server/api'
 import { openStorage } from '../server/storage'
-import { reply, finish, write } from './fixture'
+import { reply, finish, write, isDecision, startExecution } from './fixture'
 import type { SkillInstruction } from '../shared/skills'
 
 const db = await openStorage('', 'memory://')
@@ -15,6 +15,7 @@ const contexts: {
   skills?: SkillInstruction[]
 }[] = []
 const app = api(db, async (_url, init) => {
+  if (isDecision(init)) return reply(startExecution)
   const context = JSON.parse(JSON.parse(String(init?.body)).messages[1].content)
   const toolNames = JSON.parse(String(init?.body)).tools.map(
     (entry: { function: { name: string } }) => entry.function.name,

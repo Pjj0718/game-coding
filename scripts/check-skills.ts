@@ -275,6 +275,8 @@ async function exercise(db: Storage, s: Result, index: number) {
     conversation: [],
   }
   const task = new AgentTask(project, s.prompt, library)
+  // 此脚本单独评估执行阶段的 Skill 选择，沿用原有轮数及费用口径。
+  task.phase = 'execute'
   s.manualLoaded = task.skills.filter((t) => t.mode === 'manual').map((t) => t.id)
   assert.deepEqual(
     s.manualLoaded,

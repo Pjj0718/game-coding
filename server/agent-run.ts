@@ -74,6 +74,7 @@ export class AgentRun {
     }
     if (event.type === 'step' || event.type === 'progress') this.state.progress = event.text
     if (event.type === 'usage') this.state.usage = event
+    if (event.type === 'phase') this.state.phase = event.phase
     for (const viewer of this.viewers) viewer.write(event)
   }
 

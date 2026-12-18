@@ -25,6 +25,16 @@ const changes = finish.extend({
   edits: z.array(edit).max(40).optional(),
   deletes: z.array(pathSchema).max(15).optional(),
 })
+export const decisionTools = {
+  analyze_project: tool({
+    description: '读取当前项目的源码进行评估、解释或排查。本轮仅提供分析，不修改项目。',
+    inputSchema: noArgs,
+  }),
+  start_execution: tool({
+    description: '仅在用户明确要求实际创建、修改游戏或明确确认实施已有方案时开始开发。',
+    inputSchema: noArgs,
+  }),
+}
 export const selectionTools = {
   select_skills: tool({
     description: '只调用一次，ids 填入所有条件明确匹配的数字编号，未命中时传空数组。',
@@ -63,6 +73,11 @@ export const tools = {
     description: '提交已完成的草稿。自动验证编译与启动，失败后根据诊断继续修改。',
     inputSchema: finish,
   }),
+}
+export const readTools = {
+  list_files: tools.list_files,
+  read_file: tools.read_file,
+  search_code: tools.search_code,
 }
 export type Call = Exclude<TypedToolCall<typeof tools>, { dynamic: true }>
 export type Check = (
@@ -157,6 +172,8 @@ export async function execute(
   check: Check,
   signal: AbortSignal,
 ): Promise<Result> {
+  if (task.phase !== 'execute' && !(task.phase === 'analysis' && Object.hasOwn(readTools, call.toolName)))
+    throw new ClientError('当前阶段不允许使用这个工具。')
   const step = (text: string) => emit({ type: 'step', text })
   const files = task.files
   const note = (result: unknown, path?: string) => {

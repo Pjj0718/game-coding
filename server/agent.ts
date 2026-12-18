@@ -1,9 +1,19 @@
 import { readFileSync } from 'node:fs'
-import { asSchema, streamText } from 'ai'
+import { asSchema, streamText, type ToolSet } from 'ai'
 import { z } from 'zod'
-import type { Draft, Generation, Project } from '../shared/model'
+import type { AgentAnswer, Draft, Generation, Project } from '../shared/model'
 import { AgentTask, inputTokens } from './agent-context'
-import { execute, Pause, tools, selectionTools, type Call, type Check, type Emit } from './agent-tools'
+import {
+  decisionTools,
+  readTools,
+  execute,
+  Pause,
+  tools,
+  selectionTools,
+  type Call,
+  type Check,
+  type Emit,
+} from './agent-tools'
 import { config } from './model-config'
 import { ClientError } from './storage'
 import { localChanges } from './templates'
@@ -11,11 +21,14 @@ import { localChanges } from './templates'
 export { config }
 export { applyChanges } from './agent-tools'
 
+const decision = readFileSync('server/prompts/decision.md', 'utf8')
+const analysis = readFileSync('server/prompts/analysis.md', 'utf8')
+const answerOnly = {}
 const builder = readFileSync('server/prompts/builder.md', 'utf8')
 const continuousBuilder = builder + '\n' + readFileSync('server/prompts/continuous.md', 'utf8')
 const matcher = readFileSync('server/prompts/skill-matcher.md', 'utf8')
 const schemas = await Promise.all(
-  Object.entries({ ...selectionTools, ...tools }).map(async ([name, t]) => ({
+  Object.entries({ ...decisionTools, ...selectionTools, ...tools }).map(async ([name, t]) => ({
     type: 'function',
     function: {
       name,
@@ -51,6 +64,33 @@ function availableTools(task: AgentTask, continuous: boolean, resuming: boolean,
   }
   return resuming && task.strategy ? (empty ? firstFileTools : repairTools) : tools
 }
+// 同一份工具集合用于计量、发送和执行前校验，并保留各阶段具体的工具输入类型。
+function modelRound<T extends ToolSet>(system: string, available: T) {
+  return {
+    system,
+    available,
+    stream: (options: ReturnType<typeof config.options>, prompt: string) =>
+      streamText({
+        ...options,
+        system,
+        prompt,
+        tools: available,
+        onError: () => {
+          /* 错误由下方流处理统一转换，不记录原始提示或凭据。 */
+        },
+      }),
+  }
+}
+function roundPolicy(task: AgentTask, continuous: boolean, resuming: boolean, repeatedRead: boolean) {
+  if (task.phase === 'decide') return modelRound(decision, decisionTools)
+  if (task.phase === 'analysis')
+    return repeatedRead ? modelRound(analysis, answerOnly) : modelRound(analysis, readTools)
+  if (task.canSelectSkills) return modelRound(matcher, selectionTools)
+  return modelRound(
+    continuous ? continuousBuilder : builder,
+    availableTools(task, continuous, resuming, repeatedRead),
+  )
+}
 const overhead = new Map<string, Map<object, number>>()
 function fixedInput(system: string, available: object) {
   let counts = overhead.get(system)
@@ -70,7 +110,7 @@ function guardedFetch(send: typeof fetch, signal: AbortSignal, expected: number)
   return async (url, init) => {
     signal.throwIfAborted()
     const { messages, tools: sent } = JSON.parse(String(init?.body))
-    const count = inputTokens(messages[0].content, messages[1].content, sent)
+    const count = inputTokens(messages[0].content, messages[1].content, sent ?? [])
     if (messages.length !== 2 || count > config.maxInputTokens || count !== expected)
       throw new ClientError('请求与输入预算不匹配，已阻止发送。')
     return send(url, init)
@@ -109,6 +149,13 @@ class ProgressGuard {
       const novelRead = reading && !this.seen.has(key)
       this.stalled = novelRead ? 0 : this.stalled + 1
       if (novelRead) this.seen.add(key)
+    }
+    if (task.phase === 'analysis') {
+      if (this.stalled >= config.stallThreshold - 1 && !this.repeatedRead) {
+        this.repeatedRead = true
+        await emit({ type: 'progress', text: '正在整理分析结论…' })
+      }
+      return
     }
     if (diagnostic) {
       this.sameError = this.lastError === diagnostic ? this.sameError + 1 : 1
@@ -180,7 +227,7 @@ export async function generate(
   emit: Emit,
   transport?: typeof fetch,
   options: Segment = {},
-): Promise<Draft> {
+): Promise<Draft | AgentAnswer> {
   const step = (text: string) => emit({ type: 'step', text })
   signal.throwIfAborted()
   if (!input.prompt.trim()) throw new ClientError('请填写需求')
@@ -204,38 +251,50 @@ export async function generate(
   let spent = 0
   let rounds = 0
   const timeout = () => new Pause('time', '本段运行时间已到，草稿已保留。')
-  await step(
-    input.resume ? '继续执行上次的草稿' : '读取项目上下文与 ' + Object.keys(task.files).length + ' 个文件',
-  )
-  if (task.plan.length) await emit({ type: 'plan', steps: task.plan })
-  for (const skill of task.skills)
-    await step((input.resume ? '沿用 Skill · ' : '手动选用 Skill · ') + skill.name)
+  let starting = true
   try {
     while (true) {
       active.throwIfAborted()
       if (until !== undefined && Date.now() >= until) throw timeout()
-      const matching = task.canSelectSkills
-      const system = matching ? matcher : continuous ? continuousBuilder : builder
-      const codingTools = availableTools(task, continuous, !!input.resume, guard.repeatedRead)
-      const fixedTokens = fixedInput(system, matching ? selectionTools : codingTools)
-      const ctx = task.prepare(fixedTokens)
+      const deciding = task.phase === 'decide'
+      const reading = task.phase === 'analysis'
+      const { system, available, stream } = roundPolicy(
+        task,
+        continuous,
+        !!input.resume,
+        guard.repeatedRead,
+      )
+      const matching = available === selectionTools
+      if (starting && !deciding) {
+        starting = false
+        await emit({ type: 'phase', phase: task.phase })
+        await step(
+          reading
+            ? '只读分析项目源码'
+            : input.resume
+              ? '继续执行上次的草稿'
+              : '读取项目上下文与 ' + Object.keys(task.files).length + ' 个文件',
+        )
+        if (!reading) {
+          if (task.plan.length) await emit({ type: 'plan', steps: task.plan })
+          for (const skill of task.skills)
+            await step((input.resume ? '沿用 Skill · ' : '手动选用 Skill · ') + skill.name)
+        }
+      }
+      const ctx = task.prepare(fixedInput(system, available), deciding)
       if (ctx.compacted) await step('自动压缩上下文 · ' + ctx.before + ' → ' + ctx.count + ' tokens')
       const reserve = budget === undefined ? 0 : config.estimateCost(ctx.count, config.maxOutputTokens)
       if (budget !== undefined && spent + reserve > budget)
         throw new Pause('budget', '剩余费用预算不足以覆盖下一次请求，草稿已保留。')
       active.throwIfAborted()
-      const request = {
-        ...config.options(active, guardedFetch(transport ?? fetch, active, ctx.count)),
-        system,
-        prompt: ctx.prompt,
-        onError: () => {
-          /* normalize errors below, never log prompts or credentials */
-        },
-      }
-      const result = matching
-        ? streamText({ ...request, tools: selectionTools })
-        : streamText({ ...request, tools: codingTools })
+      const result = stream(
+        config.options(active, guardedFetch(transport ?? fetch, active, ctx.count)),
+        ctx.prompt,
+      )
       const calls: Call[] = []
+      let choice: 'analyze_project' | 'start_execution' | undefined
+      let text = ''
+      let complete = false
       let selection: number[] | undefined
       let size = 0,
         reported = 0,
@@ -256,12 +315,16 @@ export async function generate(
         }
         if (part.type === 'reasoning-start') await emit({ type: 'progress', text: '正在思考…' })
         if (part.type === 'tool-input-delta') size += part.delta.length
-        if (part.type === 'text-delta') size += part.text.length
+        if (part.type === 'text-delta') {
+          size += part.text.length
+          if (deciding || reading) text += part.text
+        }
         if (size - reported > progressChars) {
           reported = size
           await emit({ type: 'progress', text: '正在生成 · ' + size + ' 字符' })
         }
         if (part.type === 'finish') {
+          complete = part.finishReason === 'stop' || part.finishReason === 'tool-calls'
           truncated = part.finishReason === 'length'
           const usage = part.totalUsage
           if (budget !== undefined)
@@ -271,8 +334,11 @@ export async function generate(
             )
         }
         if (part.type === 'tool-call') {
-          if (part.dynamic || part.invalid) invalid = true
-          else if (part.toolName === 'select_skills') {
+          if (part.dynamic || part.invalid || !Object.hasOwn(available, part.toolName)) invalid = true
+          else if (part.toolName === 'analyze_project' || part.toolName === 'start_execution') {
+            if (!deciding || choice) invalid = true
+            else choice = part.toolName
+          } else if (part.toolName === 'select_skills') {
             if (!matching || selection !== undefined) invalid = true
             selection = part.input.ids
           } else calls.push(part)
@@ -280,6 +346,23 @@ export async function generate(
       }
       spent += spentThisRound
       if (continuous) await emit({ type: 'usage', rounds: ++rounds })
+      active.throwIfAborted()
+      if (deciding || reading) {
+        if (!complete || invalid)
+          throw new ClientError(
+            truncated
+              ? '回答过长，未完整返回。请缩小问题范围。'
+              : '模型没有返回有效的回答或允许的操作，未修改项目。',
+          )
+        if (choice) {
+          task.phase = choice === 'analyze_project' ? 'analysis' : 'execute'
+          continue
+        }
+        if (!calls.length) {
+          if (!text.trim()) throw new ClientError('模型没有返回文字，请重试或补充问题。')
+          return { kind: reading ? 'analysis' : 'chat', answer: text.trim() }
+        }
+      }
       if (matching) {
         // No additional model attempts for malformed selections, and no coding tools in this turn.
         const valid = !invalid && !calls.length && selection !== undefined

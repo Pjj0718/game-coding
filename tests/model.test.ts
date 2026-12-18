@@ -1,11 +1,20 @@
-import { reply, finish, write, code, type ScriptCall } from './fixture'
+import {
+  reply,
+  finish,
+  write,
+  code,
+  type ScriptCall,
+  textReply,
+  startExecution,
+  generateAfterDecision as generate,
+} from './fixture'
 import { AgentTask, tokens, inputTokens } from '../server/agent-context'
 import { Pause, tools } from '../server/agent-tools'
 import { config, ModelConfig } from '../server/model-config'
 import type { AgentUpdate } from '../shared/model'
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { generate, applyChanges } from '../server/agent'
+import { applyChanges, generate as respond } from '../server/agent'
 import { generateSchema, type Project } from '../shared/model'
 const p: Project = {
   revision: 0,
@@ -98,6 +107,207 @@ const input = { revision: 0, prompt: '添加列表', local: false }
 const controller = () => new AbortController()
 const noop = async () => {}
 const ok = async () => undefined
+
+test('首轮只提供决策工具，分析只读源码和查询结果，确认后结合前文才执行', async () => {
+  const project: Project = {
+    ...p,
+    revision: 1,
+    files: { 'App.tsx': code },
+    conversation: [
+      {
+        kind: 'chat',
+        id: 'discussion',
+        revision: 1,
+        request: '先聊聊节奏',
+        answer: '前两关不计时。',
+        replies: [],
+        actions: [],
+      },
+    ],
+  }
+  const events: AgentUpdate[] = []
+  let count = 0
+  const prompt = '看看目前这款游戏哪里不好玩，先不要改。'
+  const result = await respond(
+    project,
+    { ...input, revision: 1, prompt },
+    controller().signal,
+    async (e) => {
+      events.push(e)
+    },
+    async (_url, init) => {
+      const body = JSON.parse(String(init?.body))
+      const names = body.tools.map((tool: { function: { name: string } }) => tool.function.name)
+      const ctx = JSON.parse(body.messages[1].content)
+      assert.equal(ctx.history.at(-1).result, '前两关不计时。')
+      assert.equal(body.reasoning_effort, 'high')
+      assert.equal(ctx.request, prompt)
+      if (++count === 1) {
+        assert.deepEqual(names, ['analyze_project', 'start_execution'])
+        assert(!ctx.project.files && !ctx.skills && !ctx.availableSkills)
+        return reply(['analyze_project', {}])
+      }
+      assert.deepEqual(names, ['list_files', 'read_file', 'search_code'])
+      assert.equal(ctx.project.files['App.tsx'], code)
+      if (count === 2) return reply(['read_file', { path: 'App.tsx' }])
+      assert.equal(ctx.observations.at(-1).result.content, code)
+      return textReply('建议第三关加入限时挑战。')
+    },
+    {
+      continuous: true,
+      check: async () => {
+        throw Error('只读分析不运行游戏')
+      },
+    },
+  )
+  assert.deepEqual(result, { kind: 'analysis', answer: '建议第三关加入限时挑战。' })
+  assert.equal(count, 3)
+  assert(!JSON.stringify(events).includes('private thoughts'))
+  assert('answer' in result)
+  project.conversation.push({
+    ...result,
+    request: prompt,
+    id: 'analysis',
+    revision: 1,
+    actions: [],
+    replies: [],
+  })
+  let verified = false
+  const built = await respond(
+    project,
+    { ...input, revision: 1, prompt: '就按刚才的方案做' },
+    controller().signal,
+    noop,
+    async (_url, init) => {
+      const body = JSON.parse(String(init?.body))
+      const ctx = JSON.parse(body.messages[1].content)
+      assert.deepEqual(
+        ctx.history.map((h: { result: string }) => h.result),
+        ['前两关不计时。', result.answer],
+      )
+      if (!ctx.project.files) return reply(startExecution)
+      return reply(['edit_file', { path: 'App.tsx', before: '测试', after: '限时挑战' }], finish)
+    },
+    {
+      check: async () => {
+        verified = true
+        return undefined
+      },
+    },
+  )
+  assert(verified && 'files' in built)
+  assert.match(built.files['App.tsx'], /限时挑战/)
+  assert.equal(project.files['App.tsx'], code)
+})
+
+test('对话超过四轮仍能承接上下文，压缩后保留最新的讨论且不泄漏项目源码或 Skill', async () => {
+  const project: Project = {
+    ...p,
+    files: { 'App.tsx': 'sensitive-code' },
+    conversation: Array.from({ length: 7 }, (_, i) => ({
+      kind: 'chat' as const,
+      request: '第' + i + '个问题',
+      answer: '方案' + i,
+      id: String(i),
+      actions: [],
+      replies: [],
+      revision: 0,
+    })),
+  }
+  const lib = {
+    manual: [{ id: 'game', revision: 1, name: 'test', mode: 'manual' as const, content: 'manual secret' }],
+    automatic: [{ id: 'auto', revision: 1, name: 'test2', condition: 'auto secret' }],
+    load: async () => {
+      throw Error('不应加载 Skill')
+    },
+  }
+  for (const length of [7, 2]) {
+    if (length === 2)
+      project.conversation.unshift({
+        kind: 'chat',
+        request: '旧需求',
+        answer: '123,'.repeat(45000),
+        id: 'prior',
+        actions: [],
+        replies: [],
+        revision: 0,
+      })
+    const task = new AgentTask(project, '我想先聊聊', lib)
+    let sent = ''
+    const answer = await respond(
+      project,
+      { ...input, prompt: task.request },
+      controller().signal,
+      noop,
+      async (_url, init) => {
+        sent = JSON.parse(String(init?.body)).messages[1].content
+        return textReply('可以先讨论。')
+      },
+      { task },
+    )
+    assert('answer' in answer)
+    const ctx = JSON.parse(sent)
+    assert.equal(ctx.history.length, length)
+    assert.equal(ctx.history.at(-1).result, '方案6')
+    assert.doesNotMatch(sent, /sensitive-code|manual secret|auto secret/)
+  }
+  assert.equal(project.conversation.length, 8)
+})
+
+test('混合指令、越权工具、空响应、截断输出不能把提问或分析变成执行', async () => {
+  for (const [index, responses] of [
+    [reply(write)],
+    [reply(startExecution, write)],
+    [reply(startExecution, ['analyze_project', {}])],
+    [textReply('   ')],
+    [
+      new Response((await textReply('一半').text()).replace('"stop"', '"length"'), {
+        headers: { 'content-type': 'text/event-stream' },
+      }),
+    ],
+    [reply(['analyze_project', {}]), reply(startExecution)],
+    [reply(['analyze_project', {}]), reply(['read_file', { path: 'App.tsx' }], write)],
+  ].entries()) {
+    const task = new AgentTask(p, '只做分析')
+    const updates: AgentUpdate[] = []
+    await assert.rejects(
+      respond(
+        p,
+        { ...input, prompt: task.request },
+        controller().signal,
+        async (e) => {
+          updates.push(e)
+        },
+        async () => responses.shift()!,
+        { task, continuous: true },
+      ),
+      /没有返回|未完整/,
+      '越权或无效输入 ' + index,
+    )
+    assert.deepEqual(task.files, {})
+    assert(!JSON.stringify(updates).includes('创建 App.tsx'))
+  }
+})
+
+test('只读分析反复读取同一段时，最终只能返回文字', async () => {
+  const project = { ...p, files: { 'App.tsx': code } }
+  let calls = 0
+  const result = await respond(
+    project,
+    { ...input, prompt: '分析游戏' },
+    controller().signal,
+    noop,
+    async (_url, init) => {
+      if (++calls > config.stallThreshold + 2) throw Error('分析不应无限重复读取')
+      const body = JSON.parse(String(init?.body))
+      if (calls === 1) return reply(['analyze_project', {}])
+      if (!body.tools?.length) return textReply('现有证据不足，建议先增加玩法。')
+      return reply(['read_file', { path: 'App.tsx' }])
+    },
+    { continuous: true },
+  )
+  assert.deepEqual(result, { kind: 'analysis', answer: '现有证据不足，建议先增加玩法。' })
+})
 
 test('input threshold is inclusive, hard ceiling is enforced, original code survives compression', () => {
   assert.equal(tokens('Hello world'), 2)

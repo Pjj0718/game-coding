@@ -4,7 +4,7 @@ import { serve } from '@hono/node-server'
 import { serveStatic } from '@hono/node-server/serve-static'
 import { api } from '../server/api'
 import { openStorage } from '../server/storage'
-import { reply, finish, write, type ScriptCall } from './fixture'
+import { reply, finish, write, type ScriptCall, isDecision, startExecution, textReply } from './fixture'
 import type { Project } from '../shared/model'
 
 const db = await openStorage('', 'memory://')
@@ -43,10 +43,33 @@ const afterWrite = new Promise<void>((resolve) => {
 })
 let recoveryRounds = 0
 let renewed = false
+const discussion = '仙剑奇侠传1是什么类型的游戏？只聊形式。'
+const recommendation = '建议用俯视角地图和回合制战斗。'
+const review = '分析当前游戏的界面，先别动代码'
+const continuation = 'OK，就按刚才的方案做'
+let releaseDiscussion!: () => void
+const thinking = new Promise<void>((resolve) => {
+  releaseDiscussion = resolve
+})
 const transport: typeof fetch = async (_url, init) => {
   const body = JSON.parse(String(init?.body))
   const ctx = JSON.parse(body.messages[1].content)
   const names = body.tools.map((t: { function: { name: string } }) => t.function.name)
+  if (ctx.request === discussion) {
+    await thinking
+    return textReply('可以从视角和玩法来区分。', recommendation)
+  }
+  if (ctx.request === review) {
+    if (isDecision(init)) return reply(['analyze_project', {}])
+    assert.match(ctx.project.files['App.tsx'], /青山继续/)
+    if (!ctx.observations.length) return reply(['read_file', { path: 'App.tsx' }])
+    return textReply('目前仅有标题，建议补充交互。')
+  }
+  if (isDecision(init)) return reply(startExecution)
+  if (ctx.request === continuation) {
+    assert(ctx.history.at(-1).result.includes(recommendation))
+    return reply(write, finish)
+  }
   if (ctx.request === initialRequest) {
     ++recoveryRounds
     if (recoveryRounds <= 6) return reply(['list_files', {}])
@@ -146,10 +169,17 @@ try {
   })
   assert.equal(attempted.status(), 409)
   assert.match(await attempted.text(), /正在生成/)
+  const field = page.locator('.composer textarea')
+  await field.fill('停止后我也不想丢失这句')
+  await field.press('Enter')
+  assert.equal((await project()).active?.request, '停止测试')
   await page.getByTitle('停止生成').click()
   while (!cancelled && Date.now() < firstDeadline) await page.waitForTimeout(50)
   assert(cancelled)
   waiting = cancelled = false
+  await page.locator('.stopped').first().waitFor()
+  assert.equal(await field.inputValue(), '停止后我也不想丢失这句')
+  await field.fill('')
   await picker.click()
   await page.getByRole('button', { name: '16:9' }).click()
   await picker.filter({ hasText: '16:9' }).waitFor()
@@ -222,6 +252,41 @@ try {
   assert(!/本次约|本段约|费用不限|预计消费/.test(await page.locator('.chat').innerText()))
   assert.deepEqual(errors, [])
   console.log('OK · 取消请求传播到模型，预览和 v2 均保留')
+  await page.locator('.history-link').filter({ hasText: '预览 v1' }).click()
+  await page.locator('.history-preview').waitFor()
+  await send(review)
+  await page.locator('.answer').getByText('只读分析', { exact: true }).waitFor()
+  await page.locator('.answer').getByText('目前仅有标题，建议补充交互。').waitFor()
+  assert.match(await page.locator('.history-preview').innerText(), /v1/)
+  assert.equal((await project()).revision, 2)
+  await page.reload()
+  await page.locator('.answer').getByText('只读分析', { exact: true }).waitFor()
+  assert.equal(await page.locator('.paused-task').count(), 0)
+  console.log('OK · 预览 v1 时只读分析 v2，回答后仍预览 v1，重开不多出版本')
+  await page.context().clearCookies()
+  await page.goto(base)
+  await page.locator('.gc-create').click()
+  await send(discussion)
+  try {
+    await page.locator('.running').waitFor()
+    await field.fill(continuation)
+    await field.press('Enter')
+    await page.reload()
+    await page.locator('.running').waitFor()
+    assert.equal(await field.inputValue(), continuation)
+  } finally {
+    releaseDiscussion()
+  }
+  await page.locator('.answer').getByText('对话', { exact: true }).waitFor()
+  assert.equal(await page.locator('.artifact').count(), 0)
+  await page.reload()
+  await page.locator('.answer').getByText(recommendation, { exact: false }).waitFor()
+  assert.equal(await field.inputValue(), continuation)
+  await field.press('Enter')
+  await frame.getByText('测试', { exact: true }).waitFor()
+  assert.equal(await page.locator('.artifact').count(), 1)
+  assert.deepEqual(await page.locator('.thread .user-msg').allTextContents(), [discussion, continuation])
+  console.log('OK · 先讨论，刷新再确认执行，首次只保存 v1')
   await page.context().clearCookies()
   await page.goto(base)
   await page.locator('.gc-create').click()

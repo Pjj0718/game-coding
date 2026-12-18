@@ -2,7 +2,7 @@ import { Hono } from 'hono'
 import { getCookie, setCookie } from 'hono/cookie'
 import { bodyLimit } from 'hono/body-limit'
 import { streamSSE } from 'hono/streaming'
-import { createHash, randomBytes } from 'node:crypto'
+import { createHash, randomBytes, randomUUID } from 'node:crypto'
 import { z } from 'zod'
 import { config, generate } from './agent'
 import { AgentTask } from './agent-context'
@@ -235,7 +235,7 @@ export function api(db: Storage, transport?: typeof fetch, createCheck = project
     const { id } = z.object({ id: z.string().uuid() }).parse(await c.req.json())
     const run = current(c.get('owner'), c.get('project').id)
     if (run?.state.id === id) {
-      if (run.saving) throw new ClientError('版本正在保存，请稍候。', 409)
+      if (run.saving) throw new ClientError('正在保存，请稍候。', 409)
       run.stop()
     }
     return c.json({ ok: true })
@@ -317,6 +317,7 @@ export function api(db: Storage, transport?: typeof fetch, createCheck = project
       id: resumable ? input.runId! : '',
       request: task.request,
       replies: [...task.replies],
+      phase: task.phase,
       progress: '正在准备…',
       actions: [...(entry?.info.recentSteps ?? [])],
     })
@@ -342,7 +343,18 @@ export function api(db: Storage, transport?: typeof fetch, createCheck = project
           },
         })
         run.signal.throwIfAborted()
-        if (resumable) {
+        if ('answer' in draft) {
+          run.saving = true
+          await db.recordAnswer(p, {
+            ...draft,
+            id: run.state.id || randomUUID(),
+            revision: p.revision,
+            request: task.request,
+            replies: task.replies,
+            actions: run.state.actions,
+          })
+          await send({ type: 'sync' })
+        } else if (resumable) {
           // 只有最后一次修改后的代码通过预检才能提交。保存不依赖任何页面的连接。
           if (task.check !== 'previewed') throw new ClientError('未通过预览检查，草稿未提交。')
           run.saving = true

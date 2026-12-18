@@ -371,6 +371,9 @@ textarea {
   color: #dedee4;
   white-space: pre-line;
 }
+.turn.answer > p {
+  white-space: pre-wrap;
+}
 .intro > small {
   display: block;
   margin-top: 6px;

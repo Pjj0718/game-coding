@@ -1,7 +1,7 @@
 import { Tokenizer } from '@huggingface/tokenizers'
 import { readFileSync } from 'node:fs'
 import { gunzipSync } from 'node:zlib'
-import type { Files, Project, TaskReply } from '../shared/model'
+import type { AgentPhase, Files, Project, TaskReply } from '../shared/model'
 import type { SkillCandidate, SkillInstruction } from '../shared/skills'
 import { config } from './model-config'
 import { ClientError } from './storage'
@@ -35,8 +35,12 @@ export function prefixWithin(text: string, fits: (part: string) => boolean) {
 
 type Observation = { tool: string; result: unknown; path?: string }
 type CheckState = 'unchecked' | 'built' | 'previewed' | 'failed'
-const historyLimit = 4
-const requestExcerpt = 500
+type HistoryTurn = {
+  kind: 'chat' | 'analysis' | 'version'
+  request: string
+  clarifications?: TaskReply[]
+  result: string
+}
 const diagnosticLimit = 1800
 const fileExcerpt = 360
 const recentSummaries = 2
@@ -48,11 +52,12 @@ type SkillLibrary = {
 }
 
 export class AgentTask {
+  phase: AgentPhase = 'decide'
   readonly skills: SkillInstruction[]
   private candidates: SkillCandidate[]
   readonly files: Files
   private inline: Files
-  private history: { request: string; result: string }[]
+  private history: HistoryTurn[] = []
   private observations: Observation[] = []
   private excerpts: Files = {}
   private nextOffsets: Record<string, number> = {}
@@ -74,14 +79,21 @@ export class AgentTask {
     this.files = { ...base.files }
     this.inline = { ...base.files }
     // 按项目对话的时间顺序取最近几轮，历史预览和旧版本的父子关系不参与筛选。
-    this.history = base.versions
-      .filter((v) => v.mode !== 'restore')
-      .slice(0, historyLimit)
-      .reverse()
-      .map((v) => ({ request: v.request.slice(0, requestExcerpt), result: v.summary }))
+    const versions = new Map(base.versions.map((v) => [v.revision, v]))
+    for (const entry of base.conversation) {
+      if (entry.kind === 'stopped') continue
+      const turn = entry.kind === 'version' ? versions.get(entry.revision) : entry
+      if (!turn || ('mode' in turn && turn.mode === 'restore')) continue
+      this.history.push({
+        kind: entry.kind,
+        request: turn.request,
+        clarifications: turn.replies?.length ? turn.replies : undefined,
+        result: 'answer' in turn ? turn.answer : turn.summary,
+      })
+    }
   }
   get canSelectSkills() {
-    return this.candidates.length > 0
+    return this.phase !== 'analysis' && this.candidates.length > 0
   }
   // Consume this message's entire selection before any asynchronous load. Even [] closes it.
   async selectSkills(ids: number[]) {
@@ -165,13 +177,25 @@ export class AgentTask {
     }
     this.observations.push({ tool, result, path })
   }
-  private render() {
+  private render(deciding: boolean) {
+    if (deciding)
+      return JSON.stringify({
+        request: this.request,
+        clarifications: this.answers,
+        project: {
+          name: this.base.name,
+          aspectRatio: this.base.aspectRatio,
+          fileCount: Object.keys(this.files).length,
+        },
+        history: this.history,
+      })
     return JSON.stringify({
       request: this.request,
       clarifications: this.answers,
-      skills: this.skills.length
-        ? this.skills.map(({ name, content, mode }) => ({ name, content, mode }))
-        : undefined,
+      skills:
+        this.phase !== 'analysis' && this.skills.length
+          ? this.skills.map(({ name, content, mode }) => ({ name, content, mode }))
+          : undefined,
       project: {
         name: this.base.name,
         aspectRatio: this.base.aspectRatio,
@@ -191,8 +215,8 @@ export class AgentTask {
     })
   }
 
-  prepare(fixedTokens: number) {
-    if (this.canSelectSkills) {
+  prepare(fixedTokens: number, deciding = false) {
+    if (!deciding && this.canSelectSkills) {
       // Only the trigger text defines eligibility. Keep source, skill names and stable ids out.
       const prompt = JSON.stringify({
         request: this.request,
@@ -203,20 +227,30 @@ export class AgentTask {
       if (count > config.maxInputTokens) throw new ClientError('需求和 Skill 触发条件过长，请精简后重试。')
       return { prompt, count, before: count, compacted: false }
     }
-    let prompt = this.render()
+    let prompt = this.render(deciding)
     const before = fixedTokens + tokens(prompt)
     if (before < config.compactAt) return { prompt, count: before, before, compacted: false }
 
     // Keep structured facts, the latest result and original sources separately.
     // Remove obsolete copies permanently so the next turn does not re-expand.
     this.compacted = true
-    this.inline = {}
-    this.excerpts = {}
+    if (!deciding) {
+      this.inline = {}
+      this.excerpts = {}
+    }
     this.history = this.history.slice(-recentSummaries)
     const previous = this.observations
     this.observations = previous.slice(-1)
-    const size = () => fixedTokens + tokens(this.render())
-    while (this.history.length && size() > config.compactTarget) this.history.shift()
+    const size = () => fixedTokens + tokens(this.render(deciding))
+    while (this.history.length > 1 && size() > config.compactTarget) this.history.shift()
+    // “就按刚才的方案做”依赖最近一次回复。只精简模型输入，保留原始对话。
+    if (this.history.length && size() > config.compactTarget) {
+      const latest = this.history.at(-1)!
+      const short = { ...latest, clarifications: latest.clarifications?.slice(-1), result: '' }
+      this.history = [short]
+      const room = Math.max(config.toolResultTokens, config.compactTarget - size())
+      short.result = prefixWithin(latest.result, (text) => tokens(text) <= room)
+    }
     // 在单独的模型输入副本中优先保留最新补充，避免每删除一条都重新分词整个上下文。
     if (this.answers.length > 1 && size() >= config.compactAt) {
       const answers = this.answers
@@ -238,7 +272,9 @@ export class AgentTask {
       room -= cost
       this.observations.unshift(previous[i])
     }
-    const priorities = new Set(['App.tsx', ...Object.keys(this.changes()), ...Object.keys(this.files)])
+    const priorities = new Set(
+      deciding ? [] : ['App.tsx', ...Object.keys(this.changes()), ...Object.keys(this.files)],
+    )
     for (const path of priorities) {
       if (room <= 0) break
       if (!this.files[path]) continue
@@ -259,7 +295,7 @@ export class AgentTask {
       })
       latest.result = { truncated: true, excerpt }
     }
-    prompt = this.render()
+    prompt = this.render(deciding)
     const count = fixedTokens + tokens(prompt)
     if (count > config.maxInputTokens)
       throw new ClientError(

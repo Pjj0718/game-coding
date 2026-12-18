@@ -172,10 +172,10 @@ export function Chat({ s }: { s: Studio }) {
         <span>智能体对话</span>
       </div>
       <div className="thread" ref={container}>
-        {!v && !s.job && !p.paused && !p.stopped?.length && !s.interrupted && (
+        {!p.conversation.length && !s.job && !p.paused && !s.interrupted && (
           <div className="intro">
             <Identity />
-            <p>想做一款什么样的单人游戏？告诉我玩法、画风和需要保存的进度。</p>
+            <p>可以先聊聊游戏创意，也可以直接告诉我想做什么样的单人游戏。</p>
             <small>可在输入框下方调整画面比例，首版保存后锁定。</small>
           </div>
         )}
@@ -198,6 +198,15 @@ export function Chat({ s }: { s: Studio }) {
               </div>
             )
           }
+          if (entry.kind !== 'version')
+            return (
+              <div className="turn answer" key={'answer-' + entry.id}>
+                <Messages request={entry.request} replies={entry.replies} />
+                <Identity label={entry.kind === 'analysis' ? '只读分析' : '对话'} />
+                <p>{entry.answer}</p>
+                <OperationHistory actions={entry.actions} />
+              </div>
+            )
           const item = versions.get(entry.revision)
           if (!item) return null
           const latest = item.revision === p.revision
@@ -262,11 +271,15 @@ export function Chat({ s }: { s: Studio }) {
               label={
                 s.job.saving
                   ? '保存中'
-                  : s.job.runId
-                    ? s.job.usage
-                      ? `AI 执行中 · 第 ${s.job.usage.rounds} 轮`
-                      : 'AI 执行中'
-                    : '处理中'
+                  : s.job.phase === 'analysis'
+                    ? '只读分析中'
+                    : s.job.runId && s.job.phase === 'decide'
+                      ? '理解需求中'
+                      : s.job.runId
+                        ? s.job.usage
+                          ? `AI 执行中 · 第 ${s.job.usage.rounds} 轮`
+                          : 'AI 执行中'
+                        : '处理中'
               }
             />
             <ul className="steps">
@@ -285,7 +298,7 @@ export function Chat({ s }: { s: Studio }) {
             <Messages request={s.interrupted.request} replies={s.interrupted.replies} />
             <Identity label="任务未完成" />
             <div className="paused-task">
-              <p>未收到新版本。已保留输入和最近操作，未自动重发。</p>
+              <p>未收到任务结果。已保留输入和最近操作，未自动重发。</p>
               <OperationHistory actions={s.interrupted.actions} />
               <button className="outline small" onClick={s.dismissInterrupted}>
                 收起记录
@@ -362,17 +375,17 @@ export function Chat({ s }: { s: Studio }) {
             value={s.prompt}
             onChange={(e) => s.setPrompt(e.target.value)}
             onKeyDown={key}
-            disabled={!!s.job}
+            disabled={!!s.job && !s.job.runId}
             placeholder={
               s.job
                 ? s.job.runId
-                  ? '正在后台执行，关闭网页后仍会继续…'
+                  ? '可以先写下一条，任务结束后再发送…'
                   : '正在生成，请稍候…'
                 : p.paused
                   ? '补充要求后发送，继续当前任务…'
                   : p.revision
-                    ? '描述你想做的改动…'
-                    : '描述你想创作的游戏…'
+                    ? '提问、分析项目，或描述想做的改动…'
+                    : '聊聊创意，或描述想做的游戏…'
             }
             aria-label="输入需求"
           />
@@ -504,7 +517,9 @@ export function Chat({ s }: { s: Studio }) {
           </div>
         </div>
         <div className="keyboard">
-          <span>{background ? '后台任务结束后可发送' : 'Enter 发送'}</span>
+          <span>
+            {s.job?.runId ? '任务结束后可发送' : background ? '后台任务结束后可发送' : 'Enter 发送'}
+          </span>
           <i /> Shift + Enter 换行
         </div>
       </div>

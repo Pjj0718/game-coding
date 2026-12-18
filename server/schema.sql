@@ -54,3 +54,18 @@ ALTER TABLE forma_versions ADD COLUMN IF NOT EXISTS chat_order bigint;
 ALTER TABLE forma_versions ALTER COLUMN chat_order SET DEFAULT nextval('forma_conversation_order');
 ALTER TABLE forma_stopped_tasks ADD COLUMN IF NOT EXISTS chat_order bigint;
 ALTER TABLE forma_stopped_tasks ALTER COLUMN chat_order SET DEFAULT nextval('forma_conversation_order');
+-- 普通对话和只读分析没有源码快照。revision 是问答所依据的版本，0 表示空白项目。
+-- 与版本、停止记录共用排序序列。重复同步同一任务只保留一条，项目删除时一并清理。
+CREATE TABLE IF NOT EXISTS forma_agent_answers (
+  project_id text NOT NULL REFERENCES forma_projects(id) ON DELETE CASCADE,
+  run_id text NOT NULL,
+  revision integer NOT NULL,
+  kind text NOT NULL CHECK (kind IN ('chat','analysis')),
+  request text NOT NULL,
+  replies jsonb NOT NULL,
+  answer text NOT NULL,
+  actions jsonb NOT NULL,
+  created timestamptz NOT NULL DEFAULT now(),
+  chat_order bigint NOT NULL DEFAULT nextval('forma_conversation_order'),
+  PRIMARY KEY(project_id,run_id)
+);

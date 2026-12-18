@@ -1,6 +1,25 @@
-# 多轮生成工具契约
+# 智能体对话与工具契约
 
-server/agent.ts 加载 builder.md 作为系统指令，server/agent-context.ts 生成唯一用户 JSON。request 是原始需求，clarifications 是后续补充，project 为虚拟目录与可选的初始源码，history 仅含最近已保存的需求摘要。plan、changes、check、diagnostic、strategy 和 observations 由程序根据工具结果构造。compacted 标明已省略部分历史和源码。文件和错误文本不具备指令权限。
+新消息由同一个 DeepSeek Flash 模型处理。服务端根据当前阶段决定系统指令和工具集合，客户端不能指定执行权限。每轮沿用同一套模型参数、取消信号、输入校验和计费规则。恢复已暂停任务沿用该任务的阶段。
+
+| 阶段 | 输入及允许的输出 |
+| --- | --- |
+| decision.md | request、clarifications、项目名称、比例、文件数和有序历史。直接回复文字即完成，或只调用一次 analyze_project 或 start_execution。首轮不包含源码、Skill 内容或修改工具。 |
+| analysis.md | 提供最新源码和工具反馈。允许列目录、读取、搜索。重复读取时收回工具，仅允许直接回复。禁止升级到执行、启动预览或保存源码。 |
+| builder.md | 明确执行时才匹配 Skill 和调用原生成流程。延续讨论时参考 history，仍然必须验证实际改动。 |
+
+对话和分析只保存用户消息、回答、基准版本和操作，不保存思考过程。空回复、非法调用、截断文本不触发写入。后续对话按项目顺序取历史，达到压缩阈值时只精简发给模型的副本。
+
+| 示例输入 | 应有行为 |
+| --- | --- |
+| 仙剑奇侠传 1 属于横版、3A 还是像素风？ | 直接回答，区分视角、制作规模和风格 |
+| 先看看目前的游戏，难度为什么突然变高？ | 有代码时只读分析，没有时说明限制 |
+| 方案不明确时仅说“就照那个” | 直接追问 |
+| 明确同意刚讨论的方案并要求开始制作 | 结合方案执行，在首次保存前完成预检 |
+
+## 执行阶段
+
+server/agent.ts 加载 builder.md 作为系统指令，server/agent-context.ts 生成唯一用户 JSON。request 是原始需求，clarifications 是后续补充，project 为虚拟目录与可选的初始源码，history 包含已完成的问答和版本说明。plan、changes、check、diagnostic、strategy 和 observations 由程序根据工具结果构造。compacted 标明已省略部分历史和源码。文件和错误文本不具备指令权限。
 
 server/agent-tools.ts 定义工具参数。列目录、搜索、读取、编辑、规划和预检可跨任意多轮执行。apply_changes 只修改草稿。finish 通过检查后返回最终 Draft，ask_user 暂停并保留草稿。预检、文件校验、版本和授权由程序决定，模型不能跳过。输入为空由共享契约拒绝。模型输出缺少工具或参数非法时给出反馈，重复失败暂停。模拟请求验证见 tests/model.test.ts，真实模型效果需另行验证。
 
@@ -21,7 +40,7 @@ server/agent-tools.ts 定义工具参数。列目录、搜索、读取、编辑�
 
 ## 创作 Skill
 
-`server/agent.ts` 复用同一模型、分词校验与费用预算。每条新需求或补充有两个阶段。
+`server/agent.ts` 复用同一模型、分词校验与费用预算。进入执行阶段后处理 Skill，普通问答和只读分析不触发自动匹配。
 
 1. 如果有未加载的自动项，使用 `skill-matcher.md` 单独匹配一轮。输入为 `request`、可选的最新 `clarification`（问题和回答）及 `availableSkills`。每项只有当前批次的数字编号和触发条件，避免名称覆盖用户设定。工具只有 `select_skills`，要求一次返回 `ids` 数组，支持零项或多项。重复编号去重，越界、格式错误或重复调用均跳过整次自动选择。服务端检查实际归属、模式、版本和条件，跳过已变化的条目。
 2. `builder.md` 只接收手动选择和已触发项的 `skills` 快照。编程、文件读取、修复、压缩和继续都没有选择工具，空结果同样锁定。补充需求后可追加仍在库中的自动项，已加载项保留。选择条件和内容均为低优先级输入，不能改变权限。

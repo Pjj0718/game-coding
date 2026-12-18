@@ -33,7 +33,7 @@ await liveSession(
     console.log('OK · 模拟无效草稿、真实编译错误、模型修复和重载保留数据，后续失败保留 v1')
   },
   (body) => {
-    if (!injected) {
+    if (!injected && JSON.parse(body).project?.files) {
       injected = true
       return reply(
         ['write_file', { path: 'App.tsx', content: 'export default function App(){const = ;}' }],

@@ -329,7 +329,11 @@ function StudioApp() {
                       </div>
                       <h2>
                         {s.job
-                          ? '正在构建游戏'
+                          ? s.job.phase === 'decide'
+                            ? '正在思考'
+                            : s.job.phase === 'analysis'
+                              ? '只读分析中'
+                              : '正在构建游戏'
                           : s.dirty
                             ? '准备预览'
                             : p.paused

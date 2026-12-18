@@ -9,7 +9,7 @@ import { AgentTask } from '../server/agent-context'
 import { Pause } from '../server/agent-tools'
 import { randomUUID } from 'node:crypto'
 import { setTimeout as delay } from 'node:timers/promises'
-import { reply, write, finish } from './fixture'
+import { reply, write, finish, textReply, isDecision, startExecution } from './fixture'
 import type { EventData } from '../shared/model'
 import { AgentRun } from '../server/agent-run'
 
@@ -383,6 +383,71 @@ test('checks and paused drafts belong to their session, project, revision and on
   assert.throws(() => sessions.report(key, check!.id), /不存在/)
 })
 
+test('提问只保存问答，重开能看到原文，未生成的对话项目不复用且按访客隔离', async (t) => {
+  mkdirSync('test-results', { recursive: true })
+  const directory = mkdtempSync('test-results/chat-') + '/pg'
+  let db = await openStorage('', directory)
+  t.after(() => db.close())
+  let requests = 0
+  let app = api(db, async () => {
+    if (++requests > 1) throw Error('文本回答后不应继续调用')
+    return textReply('这是 2D 像素风', '角色扮演游戏。\n战斗采用回合制。')
+  })
+  const initial = { host: '127.0.0.1', 'x-forma': '1' }
+  const boot = await app.request('/api/boot', { headers: initial })
+  const headers = { ...initial, cookie: boot.headers.get('set-cookie')!.split(';')[0] }
+  const post = (url: string, data: unknown) =>
+    app.request('/api/projects' + url, { method: 'POST', headers, body: JSON.stringify(data) })
+  const create = async () => (await (await post('', { template: 'blank' })).json()) as Project
+  const p = await create()
+  const url = '/api/projects/' + p.id + '/view'
+  const view = async () => (await (await app.request(url, { headers })).json()) as Project
+  const prompt = '你觉得仙剑奇侠传1是一款什么游戏？我问的是形式，比如横版、3A、像素。'
+  const runId = randomUUID()
+  const response = await post('/' + p.id + '/generate', { prompt, revision: 0, runId })
+  const events = await response.text()
+  assert.equal(requests, 1)
+  assert.match(events, /"type":"sync"/)
+  assert.doesNotMatch(events, /校正工具|private thoughts|预检|暂停/)
+  const after = await view()
+  assert.equal(after.revision, 0)
+  assert.deepEqual(after.files, {})
+  assert.deepEqual(after.versions, [])
+  assert.equal(after.conversation.length, 1)
+  const status = (await (await app.request('/api/boot', { headers })).json()) as Boot
+  assert.equal(status.projects[0].hasConversation, true)
+  assert.deepEqual(after.conversation[0], {
+    kind: 'chat',
+    id: runId,
+    revision: 0,
+    request: prompt,
+    replies: [],
+    actions: [],
+    answer: '这是 2D 像素风角色扮演游戏。\n战斗采用回合制。',
+  })
+  const outsider = await app.request('/api/boot', { headers: initial })
+  assert.equal(
+    (
+      await app.request(url, {
+        headers: { ...initial, cookie: outsider.headers.get('set-cookie')!.split(';')[0] },
+      })
+    ).status,
+    404,
+  )
+  assert.notEqual((await create()).id, p.id)
+  await db.close()
+  db = await openStorage('', directory)
+  app = api(db)
+  assert.deepEqual(await view(), after)
+  // 同一个任务的同步重放不能重复保存用户的提问。
+  const first = after.conversation[0]
+  assert(first.kind === 'chat')
+  await db.recordAnswer(p, first)
+  assert.deepEqual((await view()).conversation, after.conversation)
+  assert.equal((await post('/' + p.id + '/delete', {})).status, 200)
+  assert.equal((await app.request(url, { headers })).status, 404)
+})
+
 function readEvents(response: Response) {
   assert.equal(response.status, 200)
   const reader = response.body!.getReader()
@@ -426,7 +491,8 @@ test(
     let checks = 0
     const app = api(
       db,
-      async () => {
+      async (_url, init) => {
+        if (isDecision(init)) return reply(startExecution)
         if (++calls === 1) {
           await gate
           return reply(write)
@@ -515,6 +581,7 @@ test(
     let requests = 0
     let cancelled = false
     const app = api(db, async (_url, init) => {
+      if (isDecision(init)) return reply(startExecution)
       if (++requests === 1) return reply(['ask_user', { question: '修改哪里？' }])
       return new Promise((_resolve, reject) => {
         init?.signal?.addEventListener(

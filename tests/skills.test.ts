@@ -5,10 +5,10 @@ import { PGlite } from '@electric-sql/pglite'
 import { AgentTask } from '../server/agent-context'
 import { AgentSessions } from '../server/agent-sessions'
 import { Pause } from '../server/agent-tools'
-import { config, generate } from '../server/agent'
+import { config } from '../server/agent'
 import { openStorage } from '../server/storage'
 import { skillChange, skillRefs } from '../shared/skills'
-import { finish, reply, write } from './fixture'
+import { finish, reply, write, generateAfterDecision as generate } from './fixture'
 
 const project = {
   revision: 0,

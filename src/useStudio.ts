@@ -10,6 +10,7 @@ import type {
   Player,
   TaskReply,
   AgentUsage,
+  AgentPhase,
   ActiveTask,
 } from '../shared/model'
 import { filesSchema, maxVersionActions, type AspectRatio } from '../shared/model'
@@ -39,6 +40,7 @@ export const useView = create<View>((set) => ({
   bits: set,
 }))
 type Job = {
+  phase?: AgentPhase
   runId?: string
   label: string
   usage?: AgentUsage
@@ -87,10 +89,16 @@ export function useStudio() {
   const [failure, setFailure] = useState('')
   const [toast, setToast] = useState('')
   const [modelMode, setModelMode] = useState<'single' | 'mixed'>('single')
-  const [prompt, setPrompt] = useState('')
+  const [prompt, updatePrompt] = useState('')
+  // 切换项目或刷新触发的旧回调也要拿到最新的草稿。
+  const promptRef = useRef('')
+  function setPrompt(value: string) {
+    promptRef.current = value
+    updatePrompt(value)
+  }
   const [selectedSkills, setSelectedSkills] = useState<SkillChoice[]>([])
   const [editorKey, setEditorKey] = useState(0)
-  const viewer = useRef<{ stop: () => void; detach: () => void } | null>(null)
+  const viewer = useRef<{ stop: () => void; detach: () => void; remember: () => void } | null>(null)
   const bits = useView((s) => s.bits)
   const dirty = !!draft && JSON.stringify(draft) !== JSON.stringify(p?.files)
   const busy = !!job || switching
@@ -132,6 +140,7 @@ export function useStudio() {
   }, [runningProjectId, p?.id, busy])
   useEffect(() => {
     if (p && !busy) writeComposer(p, { text: prompt, pending: interrupted })
+    else if (p && busy) viewer.current?.remember()
   }, [p, busy, prompt, interrupted])
   useEffect(() => {
     if (!toast) return
@@ -149,8 +158,8 @@ export function useStudio() {
     return () => window.removeEventListener('beforeunload', block)
   }, [dirty, job])
 
-  function accept(next: Project) {
-    setPreviewRevision(undefined)
+  function accept(next: Project, keepPreview = false) {
+    if (!keepPreview) setPreviewRevision(undefined)
     setInterrupted(undefined)
     setProject(next)
     const { id, name, revision, updated, aspectRatio } = next
@@ -160,15 +169,15 @@ export function useStudio() {
             ...b,
             runningProjectId: b.runningProjectId === id ? undefined : b.runningProjectId,
             projects: [
-              { id, name, revision, updated, aspectRatio },
+              { id, name, revision, updated, aspectRatio, hasConversation: next.conversation.length > 0 },
               ...b.projects.filter((item) => item.id !== id),
             ],
           }
         : b,
     )
-    setDraft(undefined)
+    if (!keepPreview) setDraft(undefined)
     setError('')
-    setFailure('')
+    if (!keepPreview) setFailure('')
   }
   async function previewProject(next: Project) {
     setBundle(undefined)
@@ -184,23 +193,27 @@ export function useStudio() {
     const { active, ...next } = await api<Project>(endpoint(id) + '/view')
     // 目标加载失败时保留原项目和订阅。成功后才交接，切换项目也保留浏览器历史。
     viewer.current?.detach()
-    let cached = !active ? readComposer(next) : undefined
-    if (next.stopped?.some((item) => item.id === cached?.pending?.id)) cached = undefined
-    const pending = !next.paused ? cached?.pending : undefined
+    const cached = readComposer(next)
+    const pendingId = cached?.pending?.id
+    const settled =
+      pendingId && next.conversation.some((item) => item.kind !== 'version' && item.id === pendingId)
+    const pending = !active && !next.paused && !settled ? cached?.pending : undefined
     if (info) setBoot(info)
     setProjectURL(id, !!info)
     accept(next)
     setInterrupted(pending)
     // 补充请求刚发出就刷新时，原暂停编号仍在表示服务端还没有接收这条补充。
-    const received = next.paused && cached?.pending && next.paused.id !== cached.resumeId
-    setPrompt(received ? '' : (cached?.text ?? ''))
+    const received =
+      cached?.pending && (active || settled || (next.paused && next.paused.id !== cached.resumeId))
+    const restored = cached?.nextText || (received ? '' : (cached?.text ?? ''))
+    setPrompt(restored)
     setSelectedSkills([])
     bits({
       tab: 'preview',
       path: 'App.tsx',
       modal: null,
       phone: false,
-      chat: !next.revision || !!next.paused || !!active || !!pending || !!cached?.text,
+      chat: !next.revision || !!next.paused || !!active || !!pending || !!restored || !!settled,
       expanded: false,
     })
     await previewProject(next)
@@ -292,7 +305,7 @@ export function useStudio() {
       const project = await api<ProjectRef>('/api/projects', { template: 'blank', aspectRatio, draftIds })
       const next = await open(project.id)
       if (request.trim()) {
-        if (next.revision || next.stopped?.length || next.paused || viewer.current) {
+        if (next.revision || next.conversation.length || next.paused || viewer.current) {
           setToast('项目已在其他页面使用，未自动发送新需求。')
           return
         }
@@ -382,6 +395,7 @@ export function useStudio() {
     }
     let steps: string[] = [...(attach?.actions ?? paused?.recentSteps ?? [])]
     let usage: AgentUsage | undefined = attach?.usage
+    let phase: AgentPhase = attach?.phase ?? 'decide'
     let latest = attach?.progress ?? '正在准备…'
     const taskState = (): ActiveTask => ({
       id: runId!,
@@ -389,14 +403,21 @@ export function useStudio() {
       replies,
       actions: steps,
       progress: latest,
+      phase,
       usage,
     })
     const inputText = attach?.replies.at(-1)?.answer ?? (reply || label)
     const remember = () => {
       if (runId)
-        writeComposer(project, { text: reply ?? inputText, pending: taskState(), resumeId: paused?.id })
+        writeComposer(project, {
+          text: reply ?? inputText,
+          nextText: promptRef.current,
+          pending: taskState(),
+          resumeId: paused?.id,
+        })
     }
     const session = {
+      remember,
       stop: runId ? requestStop : () => abort.abort(),
       detach() {
         remember()
@@ -411,7 +432,7 @@ export function useStudio() {
     if (runId) setBoot((b) => b && { ...b, runningProjectId: project.id })
     const progress = (text: string) => {
       latest = text
-      setJob({ runId, label, replies, usage, actions: steps, progress: text })
+      setJob({ runId, phase, label, replies, usage, actions: steps, progress: text })
     }
     const step = (text: string) => {
       steps = [...steps, text].slice(-maxVersionActions)
@@ -451,9 +472,13 @@ export function useStudio() {
               if (viewer.current !== session) return abort.abort()
               steps = e.task.actions
               usage = e.task.usage
+              phase = e.task.phase ?? phase
               progress(e.task.progress)
             } else if (viewer.current !== session) return
-            else if (e.type === 'usage') {
+            else if (e.type === 'phase') {
+              phase = e.phase
+              setJob((prev) => prev && { ...prev, phase })
+            } else if (e.type === 'usage') {
               usage = e
               setJob((prev) => prev && { ...prev, usage: e })
             } else if (e.type === 'plan') progress('更新计划 · ' + e.steps.length + ' 步')
@@ -487,7 +512,7 @@ export function useStudio() {
               }
             })
           } else {
-            setPrompt(inputText)
+            if (!promptRef.current) setPrompt(inputText)
             setInterrupted(taskState())
           }
           setToast('已停止，之前的版本仍可使用')
@@ -497,8 +522,17 @@ export function useStudio() {
           const fresh = await api<Project>(endpoint(project.id) + '/view', undefined, signal)
           signal.throwIfAborted()
           const stopped = fresh.stopped?.some((item) => item.id === runId)
+          const answered = fresh.conversation.some(
+            (item) => (item.kind === 'chat' || item.kind === 'analysis') && item.id === runId,
+          )
+          if (answered && fresh.revision === project.revision) {
+            accept(fresh, true)
+            setSelectedSkills([])
+            bits({ expanded: false, chat: true })
+            return
+          }
           if (fresh.revision === project.revision && !fresh.paused && !stopped)
-            throw Error('原任务已结束，未保存新版本。输入已恢复。')
+            throw Error('原任务已结束，未找到结果。已保留输入。')
           writeComposer(project)
           accept(fresh)
           setSelectedSkills([])
@@ -520,7 +554,7 @@ export function useStudio() {
             setBundle(undefined)
             setFailure(message(error))
           }
-          bits({ tab: 'preview', path: 'App.tsx', chat: false })
+          bits({ tab: 'preview', path: 'App.tsx', chat: !!promptRef.current })
           return
         }
         if ('paused' in result) {
@@ -562,7 +596,7 @@ export function useStudio() {
     } catch (e) {
       if (viewer.current !== session) return
       if (!manual) {
-        setPrompt(inputText)
+        if (!promptRef.current) setPrompt(inputText)
         if (!signal.aborted && runId) setInterrupted(taskState())
         setSelectedSkills(skills)
       }
@@ -593,7 +627,6 @@ export function useStudio() {
     return action(async () => {
       await api(endpoint(p.id) + '/discard', { id })
       setProject({ ...p, paused: undefined })
-      setPrompt('')
       setError('')
     })
   }

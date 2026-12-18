@@ -11,6 +11,7 @@ import type {
   Project,
   Version,
   ConversationEntry,
+  AnswerTurn,
   Files,
   Row,
   Mutation,
@@ -52,17 +53,20 @@ export async function openStorage(
     }
 
   const ref = sql.raw('id, name, revision, updated, aspect_ratio AS "aspectRatio"')
+  const hasMessages = sql`(EXISTS (SELECT 1 FROM forma_stopped_tasks s WHERE s.project_id=p.id)
+    OR EXISTS (SELECT 1 FROM forma_agent_answers a WHERE a.project_id=p.id))`
   async function list(owner: string) {
     return query<ProjectRef>(
-      sql`SELECT ${ref} FROM forma_projects WHERE owner_key=${owner} ORDER BY updated DESC`,
+      sql`SELECT ${ref}, (revision>0 OR ${hasMessages}) AS "hasConversation"
+          FROM forma_projects p WHERE owner_key=${owner} ORDER BY updated DESC`,
     )
   }
   async function emptyProjects(owner: string) {
-    // 旧工作区可能已积累多个空白项目。仅返回没有任何版本、停止记录或存档的未命名项目。
+    // 只有完全没有对话、版本和存档的未命名项目才能复用。
     return query<ProjectRef>(sql`SELECT ${ref} FROM forma_projects p
       WHERE owner_key=${owner} AND revision=0 AND name=${example('blank').name}
       AND NOT EXISTS (SELECT 1 FROM forma_versions v WHERE v.project_id=p.id)
-      AND NOT EXISTS (SELECT 1 FROM forma_stopped_tasks s WHERE s.project_id=p.id)
+      AND NOT ${hasMessages}
       AND NOT EXISTS (SELECT 1 FROM forma_records r WHERE r.project_id=p.id)
       ORDER BY updated DESC, id DESC`)
   }
@@ -82,7 +86,10 @@ export async function openStorage(
   }
   async function detail(p: ProjectRef): Promise<Project> {
     // 在同一个数据库快照内取出项目的全部对话，不读取其它版本的源码。
-    type Turn = (Version & { kind: 'version' }) | (StoppedTask & { kind: 'stopped' })
+    type Turn =
+      | (Version & { kind: 'version' })
+      | (StoppedTask & { kind: 'stopped' })
+      | (Omit<AnswerTurn, 'answer'> & { summary: string })
     const rows = await query<Turn>(sql`
       SELECT 'version' AS kind,NULL::text AS id,revision,request,replies,summary,mode,actions,created,
         COALESCE(parent_revision,revision-1) AS "parentRevision",chat_order
@@ -90,6 +97,9 @@ export async function openStorage(
       UNION ALL
       SELECT 'stopped',run_id,revision,request,replies,NULL,NULL,actions,created,NULL,chat_order
       FROM forma_stopped_tasks WHERE project_id=${p.id}
+      UNION ALL
+      SELECT kind,run_id,revision,request,replies,answer,NULL,actions,created,NULL,chat_order
+      FROM forma_agent_answers WHERE project_id=${p.id}
       ORDER BY chat_order NULLS FIRST,created,revision,id NULLS FIRST`)
     const versions: Version[] = []
     const stopped: StoppedTask[] = []
@@ -99,6 +109,9 @@ export async function openStorage(
         const { id, revision, request, replies, actions } = row
         stopped.push({ id, revision, request, replies, actions })
         conversation.push({ kind: 'stopped', id })
+      } else if (row.kind !== 'version') {
+        const { kind, id, revision, request, replies, actions, summary: answer } = row
+        conversation.push({ kind, id, revision, request, replies, actions, answer })
       } else {
         const { revision, request, replies, summary, mode, actions, created } = row
         // 兼容旧版工作台的恢复副本，差异对比使用被复制的版本。
@@ -123,6 +136,13 @@ export async function openStorage(
       conversation,
       files: p.revision ? await snapshot(p, p.revision) : {},
     }
+  }
+  async function recordAnswer(p: ProjectRef, turn: AnswerTurn) {
+    await query(sql`WITH inserted AS (
+      INSERT INTO forma_agent_answers(project_id,run_id,revision,kind,request,replies,answer,actions)
+      VALUES(${p.id},${turn.id},${p.revision},${turn.kind},${turn.request},${JSON.stringify(turn.replies)}::jsonb,${turn.answer},${JSON.stringify(turn.actions)}::jsonb)
+      ON CONFLICT (project_id,run_id) DO NOTHING RETURNING project_id
+    ) UPDATE forma_projects SET updated=now() WHERE id IN (SELECT project_id FROM inserted)`)
   }
   async function recordStop(p: ProjectRef, task: StoppedTask) {
     await query(sql`INSERT INTO forma_stopped_tasks(project_id,run_id,revision,request,replies,actions)
@@ -230,6 +250,7 @@ export async function openStorage(
     save,
     records,
     recordStop,
+    recordAnswer,
     mutate,
     kind: url ? 'PostgreSQL' : 'PGlite',
     rename: async (p: ProjectRef, name: string) =>

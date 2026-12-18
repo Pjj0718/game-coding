@@ -125,6 +125,7 @@ export type ProjectRef = {
   id: string
   name: string
   revision: number
+  hasConversation?: boolean
   updated: string
   aspectRatio: AspectRatio | null
 }
@@ -133,8 +134,12 @@ export type Version = Omit<z.infer<typeof commitSchema>, 'files' | 'title'> & {
   parentRevision: number
 }
 export type VersionInfo = Pick<Version, 'revision' | 'parentRevision' | 'mode' | 'created' | 'request'>
-// 对话只记录顺序和引用，避免重复传输每轮的补充消息和工具记录。
-export type ConversationEntry = { kind: 'version'; revision: number } | { kind: 'stopped'; id: string }
+export type AgentAnswer = { kind: 'chat' | 'analysis'; answer: string }
+type RecordedTurn = Pick<ActiveTask, 'id' | 'request' | 'replies' | 'actions'> & { revision: number }
+export type AnswerTurn = RecordedTurn & AgentAnswer
+// 版本和停止记录已有单独的集合，普通问答直接保存在对话里。
+export type ConversationEntry =
+  { kind: 'version'; revision: number } | { kind: 'stopped'; id: string } | AnswerTurn
 export type Project = ProjectRef & {
   // 版本按编号倒序，当前版本由 revision 指定。项目对话按实际发生顺序排列。
   versionHistory: VersionInfo[]
@@ -145,7 +150,7 @@ export type Project = ProjectRef & {
   active?: ActiveTask
   stopped?: StoppedTask[]
 }
-export type StoppedTask = Pick<ActiveTask, 'id' | 'request' | 'replies' | 'actions'> & { revision: number }
+export type StoppedTask = RecordedTurn
 export type Draft = {
   title?: string
   files: Files
@@ -156,15 +161,18 @@ export type Draft = {
 export type Row = { id: string; collection: string; body: Record<string, unknown>; created: string }
 export type Generation = z.infer<typeof generateSchema>
 export type AgentUsage = { type: 'usage'; rounds: number }
+export type AgentPhase = 'decide' | 'analysis' | 'execute'
 export type ActiveTask = {
   id: string
   request: string
   replies: TaskReply[]
   actions: string[]
   progress: string
+  phase?: AgentPhase
   usage?: AgentUsage
 }
 export type AgentUpdate =
+  | { type: 'phase'; phase: AgentPhase }
   | { type: 'step' | 'progress'; text: string }
   | { type: 'plan'; steps: string[] }
   | AgentUsage
