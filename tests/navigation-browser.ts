@@ -80,6 +80,8 @@ try {
   const input = page.getByLabel('输入需求')
   const menu = page.getByTitle('切换和管理项目')
   const status = page.locator('.running [role="status"]')
+  const background = page.locator('.background-task')
+  const send = page.locator('.composer .send')
   await page.goto(origin + '/?page=mine')
   await mine.click()
   await input.fill('制作跑酷游戏')
@@ -97,7 +99,11 @@ try {
   await menu.filter({ hasText: b.name }).waitFor()
   assert.equal(await page.locator('.running').count(), 0)
   await input.fill('乙的草稿')
-  assert(await page.locator('.composer .send').isDisabled())
+  assert(await send.isDisabled())
+  assert.match(await background.innerText(), /正在后台生成\s*1\/1/)
+  assert.equal(await send.evaluate((el) => getComputedStyle(el).cursor), 'not-allowed')
+  await input.press('Enter')
+  assert.equal(await input.inputValue(), '乙的草稿')
   assert(active)
   active.progress = '开始预检'
   active.actions.push(active.progress)
@@ -109,12 +115,12 @@ try {
   await page.goForward()
   await menu.filter({ hasText: b.name }).waitFor()
   assert.equal(await input.inputValue(), '乙的草稿')
-  await page.locator('.background-task').click()
+  await background.click()
   await status.filter({ hasText: active.progress }).waitFor()
   await page.getByTitle('返回首页').click()
   await mine.filter({ hasText: 'AI 执行中' }).waitFor()
   await page.locator('.gc-work-name').filter({ hasText: b.name }).click()
-  await page.locator('.background-task').waitFor()
+  await background.waitFor()
   // 模拟任务在另一个项目打开时保存，由工作台同步最新版本并解除发送限制。
   a.revision = 1
   a.files = { 'App.tsx': 'export default function App() { return <b>跑酷完成</b> }' }
@@ -133,9 +139,19 @@ try {
   a.conversation = [{ kind: 'version', revision: 1 }]
   active = undefined
   await page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')))
-  await page.locator('.background-task').waitFor({ state: 'detached' })
+  await background.waitFor({ state: 'detached' })
   assert.equal(await input.inputValue(), '乙的草稿')
-  assert(await page.locator('.composer .send').isEnabled())
+  assert(await send.isEnabled())
+  // 此标签页已打开乙，切换到其他标签页发起任务后再回来。
+  active = { id: 'other-tab', request: '调整角色', progress: '修改中', actions: [], replies: [] }
+  await page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')))
+  await background.getByText('1/1', { exact: true }).waitFor()
+  assert(await send.isDisabled())
+  active = undefined
+  await page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')))
+  await background.waitFor({ state: 'detached' })
+  assert(await send.isEnabled())
+  assert.equal(await input.inputValue(), '乙的草稿')
   await menu.click()
   await page.locator('.project-open').filter({ hasText: a.name }).click()
   await page.frameLocator('iframe[title="应用预览"]').getByText('跑酷完成').waitFor()

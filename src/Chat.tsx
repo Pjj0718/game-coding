@@ -341,13 +341,16 @@ export function Chat({ s }: { s: Studio }) {
         {background && (
           <button
             className="background-task"
-            title={background.name + ' 生成完成后即可发送新需求'}
+            title={'每次只能运行 1 个任务，点击查看「' + background.name + '」的进度'}
             onClick={() => s.pick(background.id)}
             disabled={s.navigationLocked}
           >
             <LoaderCircle className="spin" size={14} />
             <span>{background.name}</span>
             正在后台生成
+            <strong className="task-capacity" aria-label="并发任务已满，已用 1 个，共 1 个">
+              1/1
+            </strong>
             <ArrowUpRight size={14} />
           </button>
         )}
@@ -484,7 +487,7 @@ export function Chat({ s }: { s: Studio }) {
               </button>
             ) : (
               <button
-                className="send"
+                className={background ? 'send at-capacity' : 'send'}
                 onClick={s.submit}
                 disabled={!s.prompt.trim() || s.busy || !!background || !s.boot?.model}
                 title={
@@ -501,7 +504,7 @@ export function Chat({ s }: { s: Studio }) {
           </div>
         </div>
         <div className="keyboard">
-          <span>Enter 发送</span>
+          <span>{background ? '后台任务结束后可发送' : 'Enter 发送'}</span>
           <i /> Shift + Enter 换行
         </div>
       </div>

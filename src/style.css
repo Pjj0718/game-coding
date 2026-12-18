@@ -578,6 +578,17 @@ textarea {
   overflow: hidden;
   text-overflow: ellipsis;
 }
+.task-capacity {
+  flex: none;
+  padding: 0 6px;
+  border-radius: 5px;
+  background: var(--hover);
+  color: var(--quiet);
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 18px;
+  font-variant-numeric: tabular-nums;
+}
 .background-task:hover {
   color: var(--ink);
   background: var(--hover);
@@ -679,6 +690,12 @@ input::placeholder {
 .send:disabled {
   color: #55565a;
   opacity: 0.9;
+}
+.send.at-capacity:disabled {
+  background: #404145;
+  color: var(--muted);
+  opacity: 1;
+  cursor: not-allowed;
 }
 .options,
 .model-panel,

@@ -99,12 +99,14 @@ export function useStudio() {
   const runningProjectId = boot?.runningProjectId
   const backgroundProject =
     runningProjectId !== p?.id ? boot?.projects.find((item) => item.id === runningProjectId) : undefined
-  // 在首页或其他项目中也同步后台任务的结束状态。
+  // 回到编辑器时同步其他标签页发起的任务，仅在有后台任务时轮询。
   useEffect(() => {
-    if (!runningProjectId || p?.id === runningProjectId || busy) return
+    if (busy || (!p && !runningProjectId)) return
     const ctrl = new AbortController()
+    let refreshing = false
     const refresh = async () => {
-      if (document.hidden) return
+      if (document.hidden || refreshing) return
+      refreshing = true
       try {
         const info = await api<Boot>('/api/boot', undefined, ctrl.signal)
         if (!ctrl.signal.aborted && info.runningProjectId !== runningProjectId)
@@ -114,14 +116,18 @@ export function useStudio() {
           )
       } catch {
         // 下一次检查时恢复，网络波动不影响后台任务。
+      } finally {
+        refreshing = false
       }
     }
-    const timer = setInterval(refresh, 5000)
+    const timer = runningProjectId ? setInterval(refresh, 5000) : undefined
     document.addEventListener('visibilitychange', refresh)
+    window.addEventListener('focus', refresh)
     return () => {
       ctrl.abort()
       clearInterval(timer)
       document.removeEventListener('visibilitychange', refresh)
+      window.removeEventListener('focus', refresh)
     }
   }, [runningProjectId, p?.id, busy])
   useEffect(() => {
