@@ -1,5 +1,5 @@
 // 推荐流和沙箱共用这一套手势判定。画面会跟着指针移动，因此用屏幕坐标计算距离。
-export function bindSwipe(surface, enabled, send) {
+export function bindSwipe(surface, enabled, send, hostPort) {
   let start = null,
     suppress = false
   const listeners = new AbortController()
@@ -46,10 +46,8 @@ export function bindSwipe(surface, enabled, send) {
     send('drag', dy)
   }
   on('pointermove', move)
-  on('pointerup', (e) => {
-    if (!start || e.pointerId !== start.id) return
-    move(e)
-    if (!start) return
+  function finish(pointerId, screenY, timeStamp) {
+    if (!start || pointerId !== start.id) return
     const { vertical, y, t } = start
     start = null
     if (!vertical) {
@@ -57,11 +55,25 @@ export function bindSwipe(surface, enabled, send) {
       return
     }
     suppress = true
-    const dy = e.screenY - y
-    const flick = e.timeStamp - t < 240 && Math.abs(dy) >= 34
+    const dy = screenY - y
+    const flick = timeStamp - t < 240 && Math.abs(dy) >= 34
     if (flick || Math.abs(dy) >= Math.min(92, surface.clientHeight * 0.16)) send(dy < 0 ? 'up' : 'down')
     else send('cancel')
+  }
+  on('pointerup', (e) => {
+    move(e)
+    finish(e.pointerId, e.screenY, e.timeStamp)
   })
+  // 移动中的 iframe 可能丢失最后一次抬手。只接续本游戏已经开始的同一根指针。
+  hostPort?.addEventListener(
+    'message',
+    ({ data }) => {
+      if (data?.type !== 'swipe-end' || !start?.vertical || data.pointerId !== start.id) return
+      if (data.cancelled || !enabled()) cancel()
+      else finish(data.pointerId, data.screenY, data.time - performance.timeOrigin)
+    },
+    { signal: listeners.signal },
+  )
   on('pointercancel', cancel)
   on('lostpointercapture', (e) => {
     if (e.pointerId === start?.id) cancel()

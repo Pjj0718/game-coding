@@ -17,7 +17,7 @@
         }
         port.postMessage({ type: 'gesture', action, amount })
       }
-      bindSwipe(document.documentElement, () => !focused, send)
+      bindSwipe(document.documentElement, () => !focused, send, port)
       window.addEventListener('keydown', (e) => {
         if (e.key === 'Escape') send('escape')
         if (focused || !['ArrowDown', 'ArrowUp', 'Escape', 'Tab'].includes(e.key)) send('played')
@@ -39,12 +39,14 @@
     window.__reportError = report
     window.onerror = (m, src, line, col, error) => report(error || m)
     window.onunhandledrejection = (e) => report(e.reason)
-    window.__records = (payload) =>
+    const request = (type, payload) =>
       new Promise((resolve, reject) => {
         const id = ++seq
         pending.set(id, { resolve, reject })
-        port.postMessage({ type: 'db', id, payload })
+        port.postMessage({ type, id, payload })
       })
+    window.__records = (payload) => request('db', payload)
+    window.__community = (payload) => request('community', payload)
     const insert = (tag, text) => {
       const node = document.createElement(tag)
       node.textContent = text
@@ -104,14 +106,18 @@
         insert('script', data.runtime)
         insert('script', data.code)
         let attempts = 0
+        const feed = data.cover || data.playing
+        const settleMs = 100
+        const settling = () => lastResult + settleMs - performance.now()
+        const waiting = () => pending.size || settling() > 0
         const ready = () => {
           if (broken) return
           // 存档返回后，React 还可能通过后续 effect 生成关卡和牌面。
-          const waiting = () => pending.size || performance.now() - lastResult < 100
           if (waiting() || !document.getElementById('root')?.childElementCount) {
             if (++attempts > 90) return report('页面没有成功渲染，请检查 App.tsx')
-            setTimeout(ready, 55)
-          } else if (data.cover || data.playing) {
+            const remaining = settling()
+            setTimeout(ready, feed && !pending.size && remaining > 0 ? Math.ceil(remaining) : 55)
+          } else if (feed) {
             requestAnimationFrame(() =>
               requestAnimationFrame(() => {
                 if (broken) return
@@ -122,7 +128,8 @@
             )
           } else port.postMessage({ type: 'ready' })
         }
-        setTimeout(ready, 190)
+        // 滑动动画期间就检查首帧。仍须等存档稳定并连续绘制两帧，编辑器保持原来的启动时序。
+        setTimeout(ready, feed ? settleMs : 190)
       } catch (e) {
         report(e)
       }

@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto'
 import { sql, type SQL } from 'drizzle-orm'
 import { build } from 'esbuild'
 import { buildGame } from '../shared/game-build'
+import { ManifestError } from '../shared/community'
 import {
   gameTemplate,
   type GameBuild,
@@ -48,7 +49,8 @@ export function gameStore(query: <T>(q: SQL) => Promise<T[]>) {
     if (!p.revision || p.revision !== form.revision)
       throw new ClientError('作品有新版本，请刷新后再发布。', 409)
     if (!p.aspectRatio && !form.aspectRatio) throw new ClientError('请先选择游戏比例。')
-    const output = await buildGame(p.files, build).catch(() => {
+    const output = await buildGame(p.files, build).catch((error) => {
+      if (error instanceof ManifestError) throw new ClientError(error.message)
       throw new ClientError('编译失败，请在预览中修复后再发布。')
     })
     // 编译后重新核对并锁定最新版本，避免并发保存后发布过期源码。
@@ -60,11 +62,19 @@ export function gameStore(query: <T>(q: SQL) => Promise<T[]>) {
           WHERE id=${p.id} AND revision=${p.revision} AND aspect_ratio IS NULL
           RETURNING id,revision,aspect_ratio`
     const [saved] = await query<Release>(sql`WITH selected AS (${source})
-    INSERT INTO game_releases(id,project_id,author_id,name,description,revision,aspect_ratio,build)
-    SELECT ${randomUUID()},id,${viewer},${form.name},${form.description},revision,aspect_ratio,${JSON.stringify(output)}::jsonb FROM selected
-    ON CONFLICT(project_id) DO UPDATE SET name=excluded.name,description=excluded.description,revision=excluded.revision,aspect_ratio=excluded.aspect_ratio,build=excluded.build,published=now(),active=true
+    INSERT INTO game_releases(id,project_id,author_id,name,description,revision,aspect_ratio,build,last_community)
+    SELECT ${randomUUID()},id,${viewer},${form.name},${form.description},revision,aspect_ratio,${JSON.stringify(output)}::jsonb,${output.community ? JSON.stringify(output.community) : null}::jsonb FROM selected
+    ON CONFLICT(project_id) DO UPDATE SET name=excluded.name,description=excluded.description,revision=excluded.revision,aspect_ratio=excluded.aspect_ratio,build=excluded.build,published=now(),active=true,
+      last_community=coalesce(excluded.last_community,game_releases.last_community)
+    WHERE excluded.last_community IS NULL OR game_releases.last_community IS NULL
+      OR (excluded.last_community->>'season')::int > (game_releases.last_community->>'season')::int
+      OR excluded.last_community @> game_releases.last_community
     RETURNING id,name,description,revision,active,aspect_ratio AS "aspectRatio"`)
-    if (!saved) throw new ClientError('作品有新版本，请刷新后再发布。', 409)
+    if (!saved)
+      throw new ClientError(
+        '请刷新确认作品版本。修改已有榜单或统计规则时，请在 platform.json 中递增 season。',
+        409,
+      )
     return saved
   }
   async function current(game: string) {

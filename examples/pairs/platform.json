@@ -1,0 +1,10 @@
+{
+  "season": 1,
+  "minDurationMs": 200,
+  "boards": { "level": { "order": "desc", "min": 1, "max": 100000 } },
+  "stats": {
+    "clears": { "type": "count" },
+    "players": { "type": "players" },
+    "moves": { "type": "sum", "max": 100000 }
+  }
+}

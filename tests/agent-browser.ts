@@ -62,6 +62,7 @@ const transport: typeof fetch = async (_url, init) => {
   if (ctx.request === review) {
     if (isDecision(init)) return reply(['analyze_project', {}])
     assert.match(ctx.project.files['App.tsx'], /青山继续/)
+    assert.equal(ctx.project.files['game/logic.ts'], 'export const range = 42')
     if (!ctx.observations.length) return reply(['read_file', { path: 'App.tsx' }])
     return textReply('目前仅有标题，建议补充交互。')
   }
@@ -91,6 +92,8 @@ const transport: typeof fetch = async (_url, init) => {
     return reply(finish)
   }
   if (ctx.request === '停止测试') {
+    if (ctx.project.files['App.tsx'] && !ctx.project.files['game/logic.ts'])
+      return reply(['write_file', { path: 'game/logic.ts', content: 'export const range = 42' }])
     waiting = true
     return new Promise((_resolve, reject) =>
       init?.signal?.addEventListener(
@@ -225,8 +228,23 @@ try {
   await text('继续任务').waitFor()
   assert.equal(stalled, 6)
   assert.equal((await project()).revision, 1)
+  // 成功续写后只应挂载一次新版预览，异步编译时不能先拿旧代码初始化新窗口。
+  const previewStarts = await page.evaluateHandle(() => {
+    let count = 0
+    const observer = new MutationObserver((changes) => {
+      for (const { target } of changes)
+        if (target instanceof HTMLIFrameElement && target.title === '应用预览') count++
+    })
+    observer.observe(document.body, { subtree: true, attributes: true, attributeFilter: ['srcdoc'] })
+    return () => {
+      observer.disconnect()
+      return count
+    }
+  })
   await text('继续任务').click()
   await frame.getByText('青山继续').waitFor()
+  assert.equal(await previewStarts.evaluate((stop) => stop()), 1, '新版预览被重复挂载')
+  await previewStarts.dispose()
   assert.equal(saves, 0)
   assert.equal((await project()).revision, 2)
   await send('放弃测试')
@@ -243,9 +261,15 @@ try {
   assert(cancelled, '浏览器停止应中止正在执行的模型请求')
   await page.locator('.stopped').last().getByText('已停止', { exact: true }).waitFor()
   assert.equal(await page.locator('.stopped .user-msg').last().textContent(), '停止测试')
+  await page.locator('.draft-status').filter({ hasText: '1 个文件变更' }).waitFor()
+  assert.equal(await page.getByText('放弃修改', { exact: true }).count(), 0)
   await frame.getByText('青山继续').waitFor()
   assert.equal((await project()).revision, 2)
   await page.reload()
+  await page.locator('.draft-status').click()
+  await page.getByRole('button', { name: 'game/logic.ts', exact: true }).waitFor()
+  assert.equal(await page.getByLabel('选择源码文件').inputValue(), 'game/logic.ts')
+  await page.getByRole('button', { name: '预览', exact: true }).click()
   await page.locator('.stopped').last().getByText('填回输入框').click()
   assert.equal(await page.locator('.composer textarea').inputValue(), '停止测试')
   assert.equal((await project()).active, undefined)
@@ -262,7 +286,8 @@ try {
   await page.reload()
   await page.locator('.answer').getByText('只读分析', { exact: true }).waitFor()
   assert.equal(await page.locator('.paused-task').count(), 0)
-  console.log('OK · 预览 v1 时只读分析 v2，回答后仍预览 v1，重开不多出版本')
+  assert.equal((await project()).agentDraft?.files['game/logic.ts'], 'export const range = 42')
+  console.log('OK · 预览 v1 时只读分析 v2 上的工作草稿，回答后仍预览 v1，重开不多出版本')
   await page.context().clearCookies()
   await page.goto(base)
   await page.locator('.gc-create').click()

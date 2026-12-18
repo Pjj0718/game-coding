@@ -97,7 +97,7 @@ export type Game = Release & {
   favorite: boolean
   played: string | null
 }
-export type GameBuild = { code: string; css: string }
+export type GameBuild = { code: string; css: string; community?: import('./community').CommunityRules }
 export const dataSchema = z
   .object({
     collection: z.string().regex(/^[a-zA-Z][a-zA-Z0-9_-]{0,47}$/),
@@ -135,6 +135,18 @@ export type Version = Omit<z.infer<typeof commitSchema>, 'files' | 'title'> & {
 }
 export type VersionInfo = Pick<Version, 'revision' | 'parentRevision' | 'mode' | 'created' | 'request'>
 export type AgentAnswer = { kind: 'chat' | 'analysis'; answer: string }
+// 项目工作区与正式版本分开。工作区允许缺少入口文件，读取时不能拿它直接发布。
+export type AgentDraft = {
+  id: string
+  firstRunId: string
+  revision: number
+  goal: string
+  files: Files
+  changes: Record<string, string>
+  plan: string[]
+  check: 'unchecked' | 'built' | 'previewed' | 'failed'
+  diagnostic: string
+}
 type RecordedTurn = Pick<ActiveTask, 'id' | 'request' | 'replies' | 'actions'> & { revision: number }
 export type AnswerTurn = RecordedTurn & AgentAnswer
 // 版本和停止记录已有单独的集合，普通问答直接保存在对话里。
@@ -146,6 +158,7 @@ export type Project = ProjectRef & {
   versions: Version[]
   conversation: ConversationEntry[]
   files: Files
+  agentDraft?: AgentDraft
   paused?: PausedTask
   active?: ActiveTask
   stopped?: StoppedTask[]
@@ -184,7 +197,7 @@ export type EventData =
   | { type: 'error'; text: string }
   | { type: 'result'; draft: Draft }
   | { type: 'sync' }
-  | { type: 'stopped'; task?: StoppedTask }
+  | { type: 'stopped'; task?: StoppedTask; agentDraft?: AgentDraft }
 export type Boot = {
   projects: ProjectRef[]
   runningProjectId?: string

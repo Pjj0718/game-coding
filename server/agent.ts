@@ -21,10 +21,15 @@ import { localChanges } from './templates'
 export { config }
 export { applyChanges } from './agent-tools'
 
-const decision = readFileSync('server/prompts/decision.md', 'utf8')
-const analysis = readFileSync('server/prompts/analysis.md', 'utf8')
+// 平台约束随系统指令计入输入预算，不受历史压缩影响。Skill 匹配只接收筛选指令。
+const platform = readFileSync('server/prompts/platform.md', 'utf8')
+function phasePrompt(phase: 'decision' | 'analysis' | 'builder') {
+  return readFileSync(`server/prompts/${phase}.md`, 'utf8').trimEnd() + '\n\n' + platform
+}
+const decision = phasePrompt('decision')
+const analysis = phasePrompt('analysis')
 const answerOnly = {}
-const builder = readFileSync('server/prompts/builder.md', 'utf8')
+const builder = phasePrompt('builder')
 const continuousBuilder = builder + '\n' + readFileSync('server/prompts/continuous.md', 'utf8')
 const matcher = readFileSync('server/prompts/skill-matcher.md', 'utf8')
 const schemas = await Promise.all(

@@ -1,4 +1,5 @@
 import type { Files, GameBuild } from './model'
+import { readCommunity } from './community'
 import type { Plugin, build } from 'esbuild-wasm'
 const externals = ['react', 'react/jsx-runtime', '@platform/sdk', 'lucide-react']
 function virtual(files: Files): Plugin {
@@ -32,6 +33,7 @@ function virtual(files: Files): Plugin {
 
 // 仅解析项目文件和内置模块，发布和预览共用相同的编译规则。
 export async function buildGame(files: Files, compile: typeof build): Promise<GameBuild> {
+  const community = readCommunity(files)
   const result = await compile({
     stdin: {
       contents: "import App from './App.tsx'; window.mountForma(App)",
@@ -50,5 +52,5 @@ export async function buildGame(files: Files, compile: typeof build): Promise<Ga
   })
   const code = result.outputFiles.find((f) => f.path.endsWith('.js'))!.text
   const css = result.outputFiles.find((f) => f.path.endsWith('.css'))?.text ?? ''
-  return { code, css }
+  return { code, css, community }
 }

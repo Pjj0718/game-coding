@@ -4,6 +4,8 @@ import type { Gesture } from '../runtime/swipe'
 import { dataSchema, gameSizes, type AspectRatio, type Mutation, type Row } from '../shared/model'
 import type { Bundle } from './compiler'
 import { api, endpoint } from './http'
+import { communityRequest } from '../shared/community'
+import { practiceCommunity } from '../shared/practice'
 
 const frameShell = `<!doctype html><html lang="zh-CN"><meta charset="utf-8">
 <meta http-equiv="Content-Security-Policy" content="default-src 'none';script-src 'unsafe-inline';style-src 'unsafe-inline';connect-src 'none';img-src data: blob:;font-src data:;base-uri 'none';form-action 'none';object-src 'none';frame-src 'none'">
@@ -49,6 +51,7 @@ function temporaryStore(id: string) {
 
 export function mount(frame: HTMLIFrameElement, bundle: Bundle, id: string, opts: Options) {
   const temporary = opts.temporary ? temporaryStore(id) : undefined
+  const practice = !opts.game && bundle.community ? practiceCommunity(bundle.community) : undefined
   const channel = new MessageChannel()
   const port = channel.port1
   let active = true,
@@ -62,6 +65,20 @@ export function mount(frame: HTMLIFrameElement, bundle: Bundle, id: string, opts
   const reset = setInterval(() => {
     calls = 0
   }, 10000)
+  function release(e: PointerEvent) {
+    if (!e.isTrusted || !opts.game?.active()) return
+    port.postMessage({
+      type: 'swipe-end',
+      pointerId: e.pointerId,
+      screenY: e.screenY,
+      time: performance.timeOrigin + e.timeStamp,
+      cancelled: e.type === 'pointercancel',
+    })
+  }
+  if (opts.game) {
+    frame.addEventListener('pointerup', release)
+    frame.addEventListener('pointercancel', release)
+  }
   port.onmessage = async ({ data: msg }) => {
     if (!active || !msg) return
     if (msg.type === 'listening') {
@@ -82,9 +99,23 @@ export function mount(frame: HTMLIFrameElement, bundle: Bundle, id: string, opts
       clearTimeout(timer)
       opts.error(String(msg.error).slice(0, 1000))
     }
-    if (msg.type === 'db') {
+    if (msg.type === 'db' || msg.type === 'community') {
       try {
         if (++calls > 60) throw Error('数据请求过于频繁')
+        if (msg.type === 'community') {
+          if (!bundle.community) throw Error('请先在 platform.json 声明排行榜或公共统计')
+          const request = communityRequest.parse(msg.payload)
+          if (request.op !== 'read') {
+            if (opts.trial || opts.cover) throw Error('不能在启动时开局或提交成绩')
+            if (opts.game && !opts.game.active()) throw Error('游戏尚未切换完成')
+          }
+          // 由父页决定作品与发布版本。所有编辑器预览和封面都使用独立的内存数据。
+          const rows = opts.game
+            ? await api('/api/games/' + id + '/community', { revision: opts.game.revision, request })
+            : practice!(request)
+          if (active) port.postMessage({ type: 'db-result', id: msg.id, rows })
+          return
+        }
         const payload = dataSchema.parse(msg.payload)
         if (temporary) {
           const rows = await temporary(payload)
@@ -117,6 +148,11 @@ export function mount(frame: HTMLIFrameElement, bundle: Bundle, id: string, opts
         port.postMessage({ type: 'db-result', id: msg.id, rows })
         if (payload.op !== 'list') opts.onData?.()
       } catch (e) {
+        // Hook 会捕获读取错误以便玩家重试。预检仍要将配置缺失或启动写入反馈给 Agent。
+        if (active && opts.trial && msg.type === 'community') {
+          opts.error((e as Error).message.slice(0, 300))
+          return
+        }
         if (active && opts.cover) {
           opts.error('无法读取首帧数据')
           return
@@ -141,6 +177,8 @@ export function mount(frame: HTMLIFrameElement, bundle: Bundle, id: string, opts
     active = false
     clearTimeout(timer)
     clearInterval(reset)
+    frame.removeEventListener('pointerup', release)
+    frame.removeEventListener('pointercancel', release)
     frame.onload = null
     port.close()
   }

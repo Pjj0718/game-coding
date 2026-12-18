@@ -581,6 +581,13 @@ textarea {
   overflow: hidden;
   text-overflow: ellipsis;
 }
+.draft-status {
+  color: var(--quiet);
+  width: 100%;
+}
+.draft-status span {
+  margin-right: auto;
+}
 .task-capacity {
   flex: none;
   padding: 0 6px;

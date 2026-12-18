@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import type { Game } from '../shared/model'
 import { mount } from './sandbox'
-import { loadGame, type FeedArt } from './feedArt'
+import type { FeedArt } from './feedArt'
 import { Poster } from './Poster'
 import { Loading } from './panels'
 import type { Gesture } from '../runtime/swipe'
@@ -36,7 +36,8 @@ export default function GamePlayer({
       dispose: (() => void) | undefined
     setReady(false)
     fail('')
-    loadGame(game)
+    art
+      .load(game, retry > 0)
       .then(({ bundle, revision }) => {
         if (!active) return
         dispose = mount(frame.current!, bundle, id, {
@@ -62,7 +63,7 @@ export default function GamePlayer({
       active = false
       dispose?.()
     }
-  }, [id, game.published, retry])
+  }, [art, id, game.published, game.revision, retry])
   return (
     <div className={'gc-player' + (ready ? ' ready' : '')}>
       {(!ready || error) && poster && <Poster src={poster} ratio={game.aspectRatio} />}

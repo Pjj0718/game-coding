@@ -19,6 +19,44 @@ test('预检按画面比例启动、读取当前项目存档、拒绝写入并�
   const ctrl = new AbortController()
   const preview = (content: string) => check('preview', { 'App.tsx': content }, ctrl.signal)
   assert.match((await check('build', { 'App.tsx': 'const = 1' }, ctrl.signal))!, /App.tsx/)
+  const manifest = JSON.stringify({
+    boards: { record: { order: 'desc' } },
+    stats: { wins: { type: 'count' } },
+  })
+  const publicPreview = (code: string) =>
+    check('preview', { 'App.tsx': code, 'platform.json': manifest }, ctrl.signal)
+  assert.match(
+    (await preview(`
+    import {useStats} from '@platform/sdk'
+    export default function App(){useStats();return <main>统计</main>}`))!,
+    /platform.json/,
+  )
+  assert.match(
+    (await check(
+      'build',
+      { 'App.tsx': 'export default function App(){}', 'platform.json': '{' },
+      ctrl.signal,
+    ))!,
+    /platform.json/,
+  )
+  assert.equal(
+    await publicPreview(`
+    import {useLeaderboard,useStats} from '@platform/sdk'
+    export default function App(){
+      const b=useLeaderboard('record'), stats=useStats()
+      if(b.loading||stats.loading)return null
+      if(!b.preview || b.rankings.length || b.myRank !== null || stats.totals.wins !== 0) throw Error('预检混入真实成绩')
+      return <main>空榜</main>
+    }`),
+    undefined,
+  )
+  assert.match(
+    (await publicPreview(`
+    import {startRound} from '@platform/sdk'
+    startRound()
+    export default function App(){return <main>开局</main>}`))!,
+    /启动时/,
+  )
   assert.equal(
     await preview(`
     import {useRecords} from '@platform/sdk'

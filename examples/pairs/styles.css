@@ -80,10 +80,11 @@ button.open {
     grid-area: counter;
     align-self: end;
   }
-  h1 {
+  .intro {
     grid-area: title;
+  }
+  h1 {
     font-size: 5.5cqw;
-    margin: 3cqh 0;
   }
   header,
   p,
@@ -114,4 +115,141 @@ button.open {
     width: 25cqw;
     height: 7cqw;
   }
+}
+.intro {
+  display: grid;
+  justify-items: center;
+  gap: 2vh;
+  margin: 2vh 0;
+}
+.score-pill {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.42em;
+  width: auto;
+  height: 2.25em;
+  padding: 0 0.92em;
+  background: #ffeaa1;
+  color: #854321;
+  font-size: min(3.5vw, 4.1vh);
+  border: 0.12em solid #b96a3a;
+  box-shadow:
+    0 0.2em #c67c3f,
+    inset 0 0.15em #fff9cf;
+  border-radius: 3em;
+}
+.score-pill span {
+  font-size: 1.23em;
+}
+dialog {
+  background: #fff8e9;
+  color: #723342;
+  border: 0.16em solid #a04462;
+  box-shadow:
+    0 0.36em #a04462,
+    0 0.65em 2em #55232a66;
+  border-radius: 1.38em;
+  width: min(91vw, 112vh);
+  font-size: min(3.65vw, 4vh);
+  font-weight: bold;
+  padding: 0.82em 1em;
+  text-align: center;
+}
+dialog::backdrop {
+  background: #49203394;
+}
+.score-head,
+.totals,
+.standing,
+.score-foot,
+.score-foot span {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.45em;
+}
+dialog h2 {
+  margin: 0;
+  color: #b9345b;
+  font-size: 1.3em;
+}
+dialog button {
+  width: 1.8em;
+  height: 1.8em;
+  border: none;
+  border-radius: 50%;
+  padding: 0;
+  color: #a83555;
+  background: #ffe2dd;
+  font-size: 1.22em;
+  line-height: 1;
+  box-shadow: none;
+}
+dialog button:disabled {
+  opacity: 0.42;
+}
+.totals {
+  border-radius: 0.95em;
+  background: #ffe9bc;
+  margin: 0.74em 0;
+  padding: 0.6em 0;
+  color: #8f5338;
+  font-size: 0.86em;
+}
+.totals span {
+  flex: 1;
+}
+.totals b {
+  display: block;
+  font: 800 1.5em system-ui;
+  color: #733344;
+  font-variant-numeric: tabular-nums;
+}
+.ladder {
+  display: grid;
+  gap: 0.15em;
+}
+.standing {
+  padding: 0.35em 0.7em;
+  border-radius: 0.7em;
+  height: 2.35em;
+}
+.standing b {
+  min-width: 1.6em;
+  color: #ac465e;
+}
+.standing span {
+  flex: 1;
+  text-align: left;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.standing.mine {
+  background: #ffdfe3;
+}
+.standing strong {
+  color: #9c3654;
+}
+.empty {
+  padding: 2.2em 0;
+  color: #905564;
+  font-weight: 500;
+  overflow-wrap: anywhere;
+}
+.score-foot {
+  border-top: 0.1em dashed #ecc2b6;
+  padding-top: 0.65em;
+  margin: 0.62em 0 0.32em;
+  font-size: 0.92em;
+}
+dialog small {
+  display: block;
+  color: #936457;
+  font-size: 0.77em;
+  font-weight: 500;
+}
+.intro small {
+  font-size: min(3vw, 3vh);
 }

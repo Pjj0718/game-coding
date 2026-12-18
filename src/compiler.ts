@@ -1,7 +1,7 @@
 import wasmURL from 'esbuild-wasm/esbuild.wasm?url'
-import type { Files } from '../shared/model'
+import type { Files, GameBuild } from '../shared/model'
 import { buildGame } from '../shared/game-build'
-export type Bundle = { runtime: string; code: string; css: string }
+export type Bundle = GameBuild & { runtime: string }
 let init: Promise<void> | undefined
 let runtime: Promise<string> | undefined
 

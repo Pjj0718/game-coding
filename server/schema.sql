@@ -6,6 +6,9 @@ CREATE TABLE IF NOT EXISTS forma_projects (
   updated timestamptz NOT NULL DEFAULT now()
 );
 CREATE INDEX IF NOT EXISTS forma_owner ON forma_projects(owner_key,updated DESC);
+-- 同一项目只保留一份未提交的工作草稿。停止时与对话一起写入，保存正式版本时在同一事务内清空。
+-- 草稿含基线版本、任务编号、完整文件、计划与检查结果。旧项目默认为空，不改动已有版本和发布快照。
+ALTER TABLE forma_projects ADD COLUMN IF NOT EXISTS agent_draft jsonb;
 CREATE TABLE IF NOT EXISTS forma_versions (
   project_id text REFERENCES forma_projects(id) ON DELETE CASCADE,
   revision integer NOT NULL,
@@ -34,7 +37,7 @@ CREATE TABLE IF NOT EXISTS forma_records (
   created timestamptz NOT NULL DEFAULT now()
 );
 CREATE INDEX IF NOT EXISTS forma_data ON forma_records(project_id,collection,created DESC);
--- 已停止的对话独立于版本，保留当时的需求、补充和操作，不写入未完成的源码。
+-- 已停止的对话保留需求、补充和操作，未完成的源码由项目的 agent_draft 单独保存。
 -- revision 表示停止时所基于的版本，0 表示尚未完成第一版。项目删除后同步移除记录。
 CREATE TABLE IF NOT EXISTS forma_stopped_tasks (
   project_id text NOT NULL REFERENCES forma_projects(id) ON DELETE CASCADE,

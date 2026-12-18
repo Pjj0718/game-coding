@@ -61,7 +61,7 @@ const letters = {
   O: '01110 11011 11011 11011 11011 11011 01110',
   P: '11110 11011 11011 11110 11000 11000 11000',
 }
-function world(canvas: HTMLCanvasElement) {
+function world(canvas: HTMLCanvasElement, playing: boolean) {
   const aspect = canvas.clientWidth / Math.max(canvas.clientHeight, 1) || W / H
   const side = Math.max(0, Math.round((H * aspect - W) / 2))
   const extra = Math.max(0, Math.round((W / aspect - H) / 2))
@@ -204,8 +204,6 @@ function world(canvas: HTMLCanvasElement) {
       }
     }
   }
-  background()
-  const bg = ctx.getImageData(0, 0, canvas.width, canvas.height)
   function title() {
     const pixels = []
     let x = 13
@@ -226,26 +224,34 @@ function world(canvas: HTMLCanvasElement) {
     for (const [px, py, i] of pixels)
       rect(px, py, 5, 5, ['#fffbe7', '#fff6ba', '#ffea70', '#ffdb4e', '#ffbe34', '#ffad32', '#ff8932'][i])
   }
-  function drawSky(t) {
-    ctx.putImageData(bg, 0, 0)
-    for (let i = 0; i < 27; i++) {
-      let size = Math.sin(t * 2 + i * 6.85)
-      if (size > 0.25)
-        flash((i * 57) % W, (i * 37) % 179, Math.floor(size * 3), i % 2 ? '#fffbe9' : '#ffd269')
-    }
-  }
-  function lobby(t) {
-    drawSky(t)
+  // 大厅的标题和浮岛都是静止的，和天空一起绘制一次。开始游戏或尺寸变化时重建。
+  background()
+  if (!playing) {
     title()
     if (side > 55) {
       island(-side + 10, 142, 56, true)
       island(W + side - 80, 203, 69, true)
-      sprite(star, gold, -side + 32, 108 + Math.cos(t * 2) * 4, 1)
-      sprite(star, gold, W + side - 50, 168 + Math.sin(t * 2) * 4, 1)
     }
     island(2, 177, 33, false)
     island(203, 155, 41, false)
     island(66, 190, 108, true)
+  }
+  const bg = ctx.getImageData(0, 0, canvas.width, canvas.height)
+  function drawSky(t) {
+    ctx.putImageData(bg, 0, 0)
+    for (let i = 0; i < 27; i++) {
+      const y = (i * 37) % 179
+      if (!playing && y >= 46 && y <= 94) continue
+      let size = Math.sin(t * 2 + i * 6.85)
+      if (size > 0.25) flash((i * 57) % W, y, Math.floor(size * 3), i % 2 ? '#fffbe9' : '#ffd269')
+    }
+  }
+  function lobby(t) {
+    drawSky(t)
+    if (side > 55) {
+      sprite(star, gold, -side + 32, 108 + Math.cos(t * 2) * 4, 1)
+      sprite(star, gold, W + side - 50, 168 + Math.sin(t * 2) * 4, 1)
+    }
     sprite(star, gold, 41, 141 + Math.sin(t * 2) * 3, 1)
     sprite(star, gold, 171, 118 + Math.cos(t * 2) * 3, 1)
     sprite(star, gold, 186, 193 + Math.sin(t * 2) * 3, 1)
@@ -302,11 +308,13 @@ export default function App() {
   useEffect(() => {
     const canvas = ref.current!,
       still = window.matchMedia('(prefers-reduced-motion: reduce)').matches
-    let draw = world(canvas)
+    const playing = mode === 'playing'
+    const lobbyFrameMs = 1000 / 24
+    let draw = world(canvas, playing)
     function resize() {
       if (!canvas.clientWidth || !canvas.clientHeight) return
-      draw = world(canvas)
-      if (still && mode !== 'playing') draw.lobby(0)
+      draw = world(canvas, playing)
+      if (!playing) draw.lobby(still ? 0 : performance.now() / 1000)
     }
     window.addEventListener('resize', resize)
     let x = 120,
@@ -351,10 +359,14 @@ export default function App() {
       ;(saved ? update(saved.id, result) : add(result)).catch(() => {}).finally(() => setSaving(false))
     }
     function render(ms: number) {
-      const dt = Math.min(1.8, (ms - (last || ms - 16.6)) / 16.67)
-      last = ms
-      if (mode !== 'playing') draw.lobby(still ? 0 : ms / 1000)
-      else {
+      if (!playing) {
+        if (!last || ms - last >= lobbyFrameMs) {
+          draw.lobby(still ? 0 : ms / 1000)
+          last = ms - ((ms - last) % lobbyFrameMs)
+        }
+      } else {
+        const dt = Math.min(1.8, (ms - (last || ms - 16.6)) / 16.67)
+        last = ms
         const input =
           target === undefined
             ? Number(keys.has('ArrowRight') || keys.has('KeyD')) -
@@ -404,7 +416,7 @@ export default function App() {
           return
         }
       }
-      if (!still || mode === 'playing') frame = requestAnimationFrame(render)
+      if (playing || !still) frame = requestAnimationFrame(render)
     }
     frame = requestAnimationFrame(render)
     return () => {

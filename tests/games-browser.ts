@@ -77,6 +77,20 @@ try {
   await checkRatio(3, 4)
   await shot('mobile')
   const cdp = await page.context().newCDPSession(page)
+  const zoom = await button('全屏').elementHandle()
+  const zoomBox = (await zoom!.boundingBox())!
+  async function checkZoom() {
+    assert(
+      await zoom!.evaluate((el, box) => {
+        const rect = el.getBoundingClientRect()
+        const hit = document.elementFromPoint(box.x + box.width / 2, box.y + box.height / 2)
+        return (
+          el.isConnected && Math.abs(rect.x - box.x) < 1 && Math.abs(rect.y - box.y) < 1 && el.contains(hit)
+        )
+      }, zoomBox),
+      '滑动过程中全屏按钮应始终停在原位且可点击',
+    )
+  }
   async function swipe(up: boolean) {
     await page.waitForTimeout(600)
     const x = 180,
@@ -86,7 +100,13 @@ try {
       type: 'touchMove',
       touchPoints: [{ x, y: up ? 208 : 461 }],
     })
+    await page.locator('.gc-screen[inert]').waitFor({ state: 'attached' })
+    await checkZoom()
     await cdp.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] })
+    await page.waitForTimeout(90)
+    await checkZoom()
+    await page.locator('.gc-screen[inert]').waitFor({ state: 'detached' })
+    await checkZoom()
   }
   await swipe(true)
   await play('开始潜游').waitFor()
@@ -94,6 +114,31 @@ try {
   await shot('tide-mobile')
   await swipe(false)
   await play('开始游戏').waitFor()
+  // 从按钮上划走不能误触。快速滑动后浏览器可能只派发触摸事件，不再合成 click。
+  const point = { x: zoomBox.x + zoomBox.width / 2, y: zoomBox.y + zoomBox.height / 2 }
+  await cdp.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [point] })
+  await cdp.send('Input.dispatchTouchEvent', {
+    type: 'touchMove',
+    touchPoints: [{ x: point.x, y: point.y + 100 }],
+  })
+  await cdp.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] })
+  await checkZoom()
+  await zoom!.evaluate((el) =>
+    el.addEventListener(
+      'touchend',
+      (e) => {
+        if (e.cancelable) e.preventDefault()
+      },
+      { once: true, passive: false },
+    ),
+  )
+  await button('全屏').tap()
+  await button('退出全屏').tap()
+  await checkZoom()
+  await button('全屏').tap()
+  await button('退出全屏').tap()
+  await checkZoom()
+  console.log('PASS 手机上滑、下滑和切换动画期间全屏按钮保持可见，进入和退出全屏正常')
   await cdp.detach()
   await page.setViewportSize({ width: 1280, height: 720 })
   await shot('laptop')

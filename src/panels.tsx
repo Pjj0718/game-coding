@@ -116,7 +116,7 @@ export function CodePanel({
   p: Project
   current: string
   files: Files
-  change: (s: string) => void
+  change: (path: string, value: string) => void
   select: (s: string) => void
   run: () => void
   reset: () => void
@@ -134,13 +134,14 @@ export function CodePanel({
   const [issue, setIssue] = useState('')
   if (!opened && !visible) return null
   const parentRevision = p.versions.find((v) => v.revision === p.revision)?.parentRevision ?? 0
+  const draftChanged = !!Object.keys(p.agentDraft?.changes ?? {}).length
   async function toggle() {
     if (compare) {
       if (!Object.hasOwn(files, current)) select('App.tsx')
       setCompare(undefined)
       return
     }
-    if (dirty) {
+    if (dirty || draftChanged) {
       setCompare(p.files)
       return
     }
@@ -162,7 +163,11 @@ export function CodePanel({
         <span className="code-current">
           <FileIcon path={active} />
           <span title={active}>{active}</span>
-          {compare && <small>对比 {dirty ? '已保存版本' : 'v' + parentRevision}</small>}
+          {compare ? (
+            <small>对比 {dirty || draftChanged ? '已保存版本' : 'v' + parentRevision}</small>
+          ) : (
+            draftChanged && <small>工作草稿</small>
+          )}
         </span>
         <select aria-label="选择源码文件" value={active} onChange={(e) => select(e.target.value)}>
           {paths.map((k) => (
@@ -170,7 +175,7 @@ export function CodePanel({
           ))}
         </select>
         <div className="grow" />
-        {(dirty || parentRevision > 0) && (
+        {(dirty || draftChanged || parentRevision > 0) && (
           <button title={compare ? '返回编辑' : '查看差异'} disabled={busy || loading} onClick={toggle}>
             <Columns2 />
             {compare ? '返回编辑' : '查看差异'}
@@ -189,7 +194,7 @@ export function CodePanel({
             撤销修改
           </button>
         )}
-        <button className="primary small" onClick={run} disabled={busy || !dirty}>
+        <button className="primary small" onClick={run} disabled={busy || (!dirty && !draftChanged)}>
           <Play />
           保存并运行
         </button>
@@ -217,7 +222,7 @@ export function CodePanel({
             name={active}
             value={files[active] || ''}
             compare={compare ? (compare[active] ?? '') : undefined}
-            onChange={change}
+            onChange={(value) => change(active, value)}
             readOnly={busy}
           />
         </Suspense>

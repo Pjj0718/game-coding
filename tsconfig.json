@@ -24,6 +24,7 @@
     "src",
     "server",
     "shared",
+    "runtime",
     "scripts",
     "tests",
     "vite.config.ts"

@@ -2,6 +2,8 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { mkdirSync, mkdtempSync } from 'node:fs'
 import { PGlite } from '@electric-sql/pglite'
+import { setTimeout as delay } from 'node:timers/promises'
+import type { CommunitySnapshot } from '../shared/community'
 import { openStorage } from '../server/storage'
 import { api } from '../server/api'
 import type { Game, Player, Project, Release, Row } from '../shared/model'
@@ -43,6 +45,11 @@ test('发布快照、访客权限、按游戏隔离存档、下线恢复和删�
   await call(p + 'publish', author, { ...publish, revision: 0 }, 400)
   const live = await json<Release>(p + 'publish', author, publish)
   const g = 'games/' + live.id + '/'
+  const community = <T = CommunitySnapshot>(request: object) =>
+    json<T>('games/pairs/community', guest, { revision: 1, request })
+  const { roundId } = await community<{ roundId: string }>({ op: 'start' })
+  const played = delay(250) // 真实模板声明至少 200ms 才能结算。
+  const result = { op: 'finish', roundId, scores: { level: 2 }, stats: { players: 1, clears: 1, moves: 9 } }
   const feed = () => json<Game[]>('games', guest)
   const one = async () => (await feed()).find((x) => x.id === live.id)!
   assert.equal(live.aspectRatio, '16:9')
@@ -82,6 +89,8 @@ test('发布快照、访客权限、按游戏隔离存档、下线恢复和删�
   assert.equal((await one()).author, nick.nickname)
   assert.equal((await one()).authorId, nick.id)
   const before = await json(g + 'play', guest)
+  await played
+  await community(result)
   const change = {
     revision: 1,
     request: 'do-not-publish-this',
@@ -132,14 +141,23 @@ test('发布快照、访客权限、按游戏隔离存档、下线恢复和删�
       [copied.id],
     )
     await raw.query('UPDATE forma_projects SET revision=3 WHERE id=$1', [copied.id])
-    const tables = await raw.query(
+    const tables = await raw.query<{ tablename: string }>(
       "select tablename from pg_tables where schemaname='public' and tablename like 'game_%'",
     )
-    assert.equal(tables.rows.length, 5)
+    assert.deepEqual(tables.rows.map((t) => t.tablename).sort(), [
+      'game_activity',
+      'game_follows',
+      'game_players',
+      'game_releases',
+      'game_rounds',
+      'game_saves',
+      'game_scores',
+      'game_stats',
+    ])
     const indexes = await raw.query(
-      "select indexname from pg_indexes where indexname in ('game_visible','game_slot','game_liked')",
+      "select indexname from pg_indexes where indexname in ('game_visible','game_slot','game_liked','game_board_scores')",
     )
-    assert.equal(indexes.rows.length, 3)
+    assert.equal(indexes.rows.length, 4)
     const seed = await raw.query('select id from game_releases where project_id is null')
     assert.equal(seed.rows.length, 3)
   } finally {
@@ -147,6 +165,9 @@ test('发布快照、访客权限、按游戏隔离存档、下线恢复和删�
   }
   db = await openStorage('', dir)
   app = api(db)
+  const afterRestart = await community(result)
+  assert.equal(afterRestart.boards.level.myScore, 2)
+  assert.deepEqual(afterRestart.totals, { players: 1, clears: 1, moves: 9 })
   const oldCopy = await json<Project>(copyPath + 'view', author)
   assert.deepEqual(
     oldCopy.versions.map((v) => v.revision),

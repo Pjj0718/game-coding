@@ -12,6 +12,7 @@ import type {
   Version,
   ConversationEntry,
   AnswerTurn,
+  AgentDraft,
   Files,
   Row,
   Mutation,
@@ -20,6 +21,8 @@ import type {
 } from '../shared/model'
 import type { z } from 'zod'
 import { gameStore } from './games'
+import { community } from './community'
+import type { CommunityRequest } from '../shared/community'
 import { skillStore } from './skills'
 import { defaultAspectRatio, gameTemplate, type AspectRatio, type Template } from '../shared/model'
 import { example } from './templates'
@@ -44,7 +47,12 @@ export async function openStorage(
   async function query<T>(statement: SQL): Promise<T[]> {
     return (await db.execute(statement)).rows as T[]
   }
-  for (const script of ['server/schema.sql', 'server/games.sql', 'server/skills.sql'])
+  for (const script of [
+    'server/schema.sql',
+    'server/games.sql',
+    'server/skills.sql',
+    'server/community.sql',
+  ])
     for (const part of readFileSync(script, 'utf8')
       .split(';')
       .map((s) => s.trim())
@@ -85,6 +93,10 @@ export async function openStorage(
     return file.files
   }
   async function detail(p: ProjectRef): Promise<Project> {
+    const [workspace] = await query<{ draft: AgentDraft | null }>(
+      sql`SELECT agent_draft AS draft FROM forma_projects WHERE id=${p.id} AND revision=${p.revision}`,
+    )
+    if (!workspace) throw new ClientError('项目已更新，请刷新。', 409)
     // 在同一个数据库快照内取出项目的全部对话，不读取其它版本的源码。
     type Turn =
       | (Version & { kind: 'version' })
@@ -134,6 +146,7 @@ export async function openStorage(
       versions,
       stopped,
       conversation,
+      agentDraft: workspace.draft ?? undefined,
       files: p.revision ? await snapshot(p, p.revision) : {},
     }
   }
@@ -144,10 +157,14 @@ export async function openStorage(
       ON CONFLICT (project_id,run_id) DO NOTHING RETURNING project_id
     ) UPDATE forma_projects SET updated=now() WHERE id IN (SELECT project_id FROM inserted)`)
   }
-  async function recordStop(p: ProjectRef, task: StoppedTask) {
-    await query(sql`INSERT INTO forma_stopped_tasks(project_id,run_id,revision,request,replies,actions)
+  async function recordStop(p: ProjectRef, task: StoppedTask, draft?: AgentDraft) {
+    // 重复停止同一任务不能覆盖后续的草稿。只读操作停止时保留原工作区。
+    await query(sql`WITH inserted AS (
+      INSERT INTO forma_stopped_tasks(project_id,run_id,revision,request,replies,actions)
       VALUES(${p.id},${task.id},${p.revision},${task.request},${JSON.stringify(task.replies)}::jsonb,${JSON.stringify(task.actions)}::jsonb)
-      ON CONFLICT (project_id,run_id) DO NOTHING`)
+      ON CONFLICT (project_id,run_id) DO NOTHING RETURNING project_id
+    ) UPDATE forma_projects SET updated=now(), agent_draft=COALESCE(${draft ? JSON.stringify(draft) : null}::jsonb,agent_draft)
+      WHERE id IN (SELECT project_id FROM inserted) AND revision=${p.revision}`)
   }
   async function create(owner: string, kind: Template, ratio: AspectRatio | null = null) {
     if (kind === 'blank' || gameTemplate.safeParse(kind).success) ratio ??= defaultAspectRatio
@@ -176,7 +193,7 @@ export async function openStorage(
     if (!next) throw new ClientError('项目已经在别处更新，请刷新后继续。', 409)
     return next
   }
-  async function save(p: ProjectRef, value: z.infer<typeof commitSchema>) {
+  async function save(p: ProjectRef, value: z.infer<typeof commitSchema>, draftId?: string) {
     if (value.mode === 'restore') throw new ClientError('历史版本仅供预览，请刷新工作台。', 409)
     if (p.revision !== value.revision) throw new ClientError('项目已经在别处更新，请刷新后继续。', 409)
     if (!p.revision && !p.aspectRatio) throw new ClientError('请先选择游戏比例。')
@@ -184,8 +201,9 @@ export async function openStorage(
       throw new ClientError('画面比例已更新，请刷新后再保存。', 409)
     const [next] = await query<ProjectRef>(sql`WITH changed AS (
       UPDATE forma_projects SET revision=(SELECT COALESCE(MAX(revision),0)+1 FROM forma_versions WHERE project_id=${p.id}),
-      updated=now(),name=${p.revision === 0 && value.title ? value.title : p.name}
-      WHERE id=${p.id} AND revision=${value.revision} AND aspect_ratio IS NOT DISTINCT FROM ${p.aspectRatio} RETURNING ${ref}
+      updated=now(),name=${p.revision === 0 && value.title ? value.title : p.name},agent_draft=NULL
+      WHERE id=${p.id} AND revision=${value.revision} AND aspect_ratio IS NOT DISTINCT FROM ${p.aspectRatio}
+        AND (agent_draft->>'id') IS NOT DISTINCT FROM ${draftId ?? null}::text RETURNING ${ref}
     ), saved AS (
       INSERT INTO forma_versions(project_id,revision,parent_revision,request,replies,summary,files,mode,actions)
       SELECT id,revision,${value.revision},${value.request},${JSON.stringify(value.replies ?? [])}::jsonb,${value.summary},${JSON.stringify(value.files)}::jsonb,${value.mode},${JSON.stringify(value.actions)}::jsonb
@@ -239,6 +257,14 @@ export async function openStorage(
   }
   return {
     games: gameStore(query),
+    community: (game: string, player: string, revision: number, request: CommunityRequest) =>
+      db.transaction(async (tx) =>
+        community(
+          async <T>(q: SQL) => (await tx.execute(q)).rows as T[],
+          { game, player, revision },
+          request,
+        ),
+      ),
     skills: skillStore(query),
     list,
     emptyProjects,

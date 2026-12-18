@@ -333,6 +333,57 @@ test('项目对话按发生顺序保留停止记录与修改，超过 50 轮仍�
     ['before', 'on52', 'afterPreview'],
   )
   assert.ok(!new AgentTask(full, '新消息').prepare(0).prompt.includes('停止'))
+  for (const id of ['first', 'second']) {
+    const task = new AgentTask(await db.detail(p), '本轮要求 ' + id)
+    task.files[id + '.ts'] = 'export const value = 1'
+    await db.recordStop(
+      p,
+      {
+        id,
+        revision: p.revision,
+        request: task.request,
+        actions: [],
+        replies: [],
+      },
+      task.checkpoint(id),
+    )
+  }
+  const resumed = new AgentTask(await db.detail(p), '继续')
+  const { history, work } = JSON.parse(resumed.prepare(0).prompt)
+  assert.deepEqual(
+    history.slice(52).map((h: { request: string }) => h.request),
+    ['本轮要求 first', '本轮要求 second'],
+  )
+  assert.equal(work.goal, '本轮要求 first')
+  assert.deepEqual(resumed.changes(), { 'first.ts': '新增', 'second.ts': '新增' })
+  await assert.rejects(
+    db.save(
+      p,
+      {
+        revision: p.revision,
+        request: '过期页面',
+        mode: 'manual',
+        summary: '旧草稿',
+        actions: [],
+        files: full.files,
+      },
+      'first',
+    ),
+    /项目已经在别处更新/,
+  )
+  const next = await db.save(
+    p,
+    {
+      revision: p.revision,
+      request: '保存草稿',
+      mode: 'manual',
+      summary: '手动提交',
+      actions: [],
+      files: resumed.files,
+    },
+    'second',
+  )
+  assert.equal((await db.detail(next)).agentDraft, undefined)
   assert.deepEqual((await db.detail(await db.create('owner', 'blank'))).conversation, [])
   await db.remove(p)
 })
@@ -664,3 +715,127 @@ test('关闭最后一个页面不会取消后台任务，显式停止仍可立�
     run.finish()
   }
 })
+
+test(
+  '停止后保留文件、计划与检查上下文，重启后问答不丢草稿，续写只提交预检成功的新版本',
+  { timeout: 45000 },
+  async (t) => {
+    mkdirSync('test-results', { recursive: true })
+    const directory = mkdtempSync('test-results/draft-') + '/pg'
+    let db = await openStorage('', directory)
+    t.after(() => db.close())
+    const base = { 'App.tsx': 'export default () => <p>baseline-only</p>', 'old.ts': 'export const old=1' }
+    const draft = {
+      'App.tsx': 'export default () => <p>draft-only</p>',
+      'game/logic.ts': 'export const range=42',
+    }
+    const prompt = '缩短触发距离，人物相距太远时不要战斗'
+    const plan = ['修改距离判定', '验证并提交']
+    const contexts: any[] = []
+    let started!: () => void
+    const waiting = new Promise<void>((resolve) => {
+      started = resolve
+    })
+    let checks = 0
+    const transport: typeof fetch = async (_url, init) => {
+      const ctx = JSON.parse(JSON.parse(String(init?.body)).messages[1].content)
+      contexts.push(ctx)
+      if (ctx.request === '先说说思路') return textReply('可以检查角色碰撞范围。')
+      if (ctx.request === '先分析，别动代码') {
+        if (isDecision(init)) return reply(['analyze_project', {}])
+        return textReply('草稿里距离是 42。')
+      }
+      if (isDecision(init)) return reply(startExecution)
+      if (ctx.request === '再缩小一点')
+        return reply(['edit_file', { path: 'game/logic.ts', before: '42', after: '24' }], finish)
+      if (!ctx.plan.length)
+        return reply(
+          ['update_plan', { steps: plan }],
+          ['write_file', { path: 'App.tsx', content: draft['App.tsx'] }],
+          ['write_file', { path: 'game/logic.ts', content: draft['game/logic.ts'] }],
+          ['delete_file', { path: 'old.ts' }],
+          ['run_preview', {}],
+        )
+      return new Promise((_resolve, reject) => {
+        init?.signal?.addEventListener('abort', () => reject(init.signal?.reason), { once: true })
+        started()
+      })
+    }
+    const build = () =>
+      api(db, transport, () => async () => (++checks === 1 ? '角色距离检查未通过' : undefined))
+    let app = build()
+    const auth = { host: '127.0.0.1', 'x-forma': '1' }
+    const login = async () => ({
+      ...auth,
+      cookie: (await app.request('/api/boot', { headers: auth })).headers.get('set-cookie')!.split(';')[0],
+    })
+    const headers = await login()
+    const post = (path: string, body: object) =>
+      app.request('/api/projects' + path, { headers, method: 'POST', body: JSON.stringify(body) })
+    const p = (await (await post('', { template: 'blank', aspectRatio: '16:9' })).json()) as Project
+    const path = '/' + p.id + '/'
+    const view = async () =>
+      (await (await app.request('/api/projects' + path + 'view', { headers })).json()) as Project
+    const initial = { revision: 0, mode: 'manual', request: '最初需求', summary: '基线', files: base }
+    assert.equal((await post(path + 'save', initial)).status, 200)
+    const send = async (prompt: string, runId = randomUUID()) =>
+      (await post(path + 'generate', { revision: 1, prompt, runId })).text()
+    const id = randomUUID()
+    const running = send(prompt, id)
+    await waiting
+    assert.deepEqual(contexts.at(-1).project.files, draft)
+    await post(path + 'stop', { id })
+    assert.match(await running, /"type":"stopped"/)
+    const stopped = await view()
+    assert.equal(stopped.revision, 1)
+    assert.deepEqual(stopped.files, base)
+    assert.deepEqual(stopped.agentDraft?.files, draft)
+    assert.deepEqual(stopped.agentDraft?.plan, plan)
+    assert.equal(stopped.agentDraft?.diagnostic, '角色距离检查未通过')
+    assert.equal(stopped.agentDraft?.check, 'failed')
+    assert.equal(stopped.paused, undefined)
+    const published = await post(path + 'publish', { name: '距离测试', description: '正式版', revision: 1 })
+    assert.equal(published.status, 200)
+    const release = (await published.json()) as { id: string }
+    const play = await app.request('/api/games/' + release.id + '/play', { headers })
+    const output = await play.text()
+    assert.match(output, /baseline-only/)
+    assert.doesNotMatch(output, /draft-only/)
+    assert.equal(
+      (await app.request('/api/projects' + path + 'view', { headers: await login() })).status,
+      404,
+    )
+    await db.close()
+    db = await openStorage('', directory)
+    app = build()
+    assert.deepEqual((await view()).agentDraft, stopped.agentDraft)
+    assert.equal(
+      (await post(path + 'save', { ...initial, revision: 1 })).status,
+      409,
+      '旧标签页不应静默覆盖工作草稿',
+    )
+    assert.match(await send('先说说思路'), /"type":"sync"/)
+    assert(contexts.at(-1).history.some((h: any) => h.request === prompt))
+    assert(!JSON.stringify(contexts.at(-1)).includes('export const range'))
+    assert.match(await send('先分析，别动代码'), /"type":"sync"/)
+    assert.deepEqual(contexts.at(-1).project.files, draft)
+    assert.deepEqual((await view()).agentDraft, stopped.agentDraft)
+    assert.match(await send('再缩小一点'), /"type":"sync"/)
+    const ctx = contexts.at(-1)
+    assert.deepEqual(ctx.project.files, draft)
+    assert.deepEqual(ctx.changes, { 'App.tsx': '修改', 'game/logic.ts': '新增', 'old.ts': '删除' })
+    assert.deepEqual(ctx.plan, plan)
+    assert.equal(ctx.diagnostic, '角色距离检查未通过')
+    assert.equal(ctx.check, 'unchecked')
+    assert(ctx.history.some((h: any) => h.request === prompt))
+    assert.equal(checks, 2)
+    const saved = await view()
+    assert.equal(saved.revision, 2)
+    assert.equal(saved.agentDraft, undefined)
+    assert(!new AgentTask(saved, '再来').prepare(0).prompt.includes('"kind":"stopped"'))
+    assert.equal(saved.files['game/logic.ts'], 'export const range=24')
+    assert.equal(saved.files['old.ts'], undefined)
+    assert.equal(saved.stopped?.[0].request, prompt)
+    assert.deepEqual(await db.snapshot(p, 1), base)
+  },
+)

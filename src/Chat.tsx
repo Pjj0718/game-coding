@@ -97,6 +97,7 @@ export function Chat({ s }: { s: Studio }) {
   const stopped = useMemo(() => new Map(p.stopped?.map((task) => [task.id, task])), [p.stopped])
   const v = versions.get(p.revision)
   const background = s.backgroundProject
+  const changedPaths = Object.keys(p.agentDraft?.changes ?? {})
   const example = v?.mode === 'example'
   const source = p.files['App.tsx'] ?? ''
   const ledger = !!p.files['Charts.tsx'] && source.includes('transactions')
@@ -351,6 +352,32 @@ export function Chat({ s }: { s: Studio }) {
         )}
       </div>
       <div className="compose-area">
+        {p.agentDraft && !s.job && !p.paused && (
+          <button
+            className="background-task draft-status"
+            title={
+              p.revision
+                ? '继续对话会沿用草稿，预览和发布仍使用正式版本'
+                : '继续对话会沿用草稿，检查通过后才能预览'
+            }
+            onClick={() =>
+              bits({
+                tab: 'code',
+                path: changedPaths.find((path) => path in s.files) ?? 'App.tsx',
+                chat: false,
+                expanded: false,
+              })
+            }
+          >
+            <FileCode2 size={14} />
+            <span>
+              {changedPaths.length
+                ? '已保留草稿 · ' + changedPaths.length + ' 个文件变更'
+                : '已保留任务上下文'}
+            </span>
+            查看代码 <ArrowUpRight size={14} />
+          </button>
+        )}
         {background && (
           <button
             className="background-task"
@@ -383,9 +410,11 @@ export function Chat({ s }: { s: Studio }) {
                   : '正在生成，请稍候…'
                 : p.paused
                   ? '补充要求后发送，继续当前任务…'
-                  : p.revision
-                    ? '提问、分析项目，或描述想做的改动…'
-                    : '聊聊创意，或描述想做的游戏…'
+                  : p.agentDraft
+                    ? '接着讨论，或继续修改草稿…'
+                    : p.revision
+                      ? '提问、分析项目，或描述想做的改动…'
+                      : '聊聊创意，或描述想做的游戏…'
             }
             aria-label="输入需求"
           />

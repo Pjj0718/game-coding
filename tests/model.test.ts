@@ -11,11 +11,13 @@ import {
 import { AgentTask, tokens, inputTokens } from '../server/agent-context'
 import { Pause, tools } from '../server/agent-tools'
 import { config, ModelConfig } from '../server/model-config'
+import { readFileSync } from 'node:fs'
 import type { AgentUpdate } from '../shared/model'
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { applyChanges, generate as respond } from '../server/agent'
 import { generateSchema, type Project } from '../shared/model'
+import { readCommunity } from '../shared/community'
 const p: Project = {
   revision: 0,
   files: {},
@@ -107,6 +109,70 @@ const input = { revision: 0, prompt: '添加列表', local: false }
 const controller = () => new AbortController()
 const noop = async () => {}
 const ok = async () => undefined
+const platform = readFileSync('server/prompts/platform.md', 'utf8').trim()
+function assertPlatform(messages: { role: string; content: string }[]) {
+  assert.deepEqual(
+    messages.map((m) => m.role),
+    ['system', 'user'],
+  )
+  assert.equal(messages[0].content.split(platform).length, 2, '系统消息应包含且仅包含一份平台说明')
+  assert(!messages[1].content.includes(platform))
+}
+
+test('平台能力和真实数据规则随每轮系统指令发送，覆盖对话、只读分析和两种执行模式', async () => {
+  assert.match(platform, /useRecords/)
+  assert.match(platform, /按游戏和玩家隔离/)
+  assert.match(platform, /禁止伪造业务数据/)
+  assert.match(platform, /跨玩家排行榜/)
+  for (const name of ['useLeaderboard', 'useStats', 'startRound', 'finishRound', 'submitScore']) {
+    assert(platform.includes(name), '缺少 SDK 使用说明 ' + name)
+  }
+  assert.doesNotMatch(platform, /没有共享集合、跨玩家排行榜|唯一的持久化接口/)
+  const example = platform.match(/\x60{3}json\s*([\s\S]*?)\x60{3}/)
+  assert(example, '平台说明应包含可用的 platform.json 样例')
+  const rules = readCommunity({ 'platform.json': example[1] })!
+  assert.equal(rules.boards.best.order, 'desc')
+  assert.equal(rules.stats.players.type, 'players')
+  const project = {
+    ...p,
+    files: { 'App.tsx': code, 'ranking.ts': 'export const DEMO_ENTRIES = [{ score: 88 }]' },
+  }
+  const run = async (prompt: string, responses: Response[], continuous = false) => {
+    const result = await respond(
+      project,
+      { ...input, prompt },
+      controller().signal,
+      noop,
+      async (_, init) => {
+        assertPlatform(JSON.parse(String(init?.body)).messages)
+        return responses.shift() ?? assert.fail('不应额外请求模型')
+      },
+      { continuous, check: ok },
+    )
+    assert.equal(responses.length, 0)
+    return result
+  }
+  const chat = await run('发布后游戏进度保存在哪里？', [textReply('由平台服务端按玩家保存。')])
+  assert('kind' in chat && chat.kind === 'chat')
+  const analysis = await run('你这个排行榜是假的吧？先检查成绩的来源。', [
+    reply(['analyze_project', {}]),
+    reply(['read_file', { path: 'ranking.ts' }]),
+    textReply('榜单含有写死的成绩。'),
+  ])
+  assert('kind' in analysis && analysis.kind === 'analysis')
+  for (const continuous of [false, true]) {
+    const result = await run(
+      '删掉模拟排行榜，没有成绩时显示空状态。',
+      [
+        reply(startExecution),
+        reply(['delete_file', { path: 'ranking.ts' }]),
+        reply(['finish', { title: '测试', summary: '移除模拟数据' }]),
+      ],
+      continuous,
+    )
+    assert('files' in result && !Object.hasOwn(result.files, 'ranking.ts'))
+  }
+})
 
 test('首轮只提供决策工具，分析只读源码和查询结果，确认后结合前文才执行', async () => {
   const project: Project = {
@@ -300,6 +366,7 @@ test('只读分析反复读取同一段时，最终只能返回文字', async ()
     async (_url, init) => {
       if (++calls > config.stallThreshold + 2) throw Error('分析不应无限重复读取')
       const body = JSON.parse(String(init?.body))
+      assertPlatform(body.messages)
       if (calls === 1) return reply(['analyze_project', {}])
       if (!body.tools?.length) return textReply('现有证据不足，建议先增加玩法。')
       return reply(['read_file', { path: 'App.tsx' }])
@@ -346,6 +413,7 @@ test('large source is paged, read back exactly and compressed repeatedly, all ou
     const ctx = JSON.parse(prompt)
     assert.equal(ctx.request, input.prompt)
     assert(ctx.compacted)
+    assertPlatform(messages)
     assert.equal(ctx.project.files['extra.ts'], undefined)
     if (round++ === 0)
       return reply(

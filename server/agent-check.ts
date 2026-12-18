@@ -3,6 +3,7 @@ import { readFile } from 'node:fs/promises'
 import { build, type BuildFailure } from 'esbuild'
 import type { Browser } from 'playwright-core'
 import { buildGame } from '../shared/game-build'
+import { ManifestError } from '../shared/community'
 import type { GameBuild, ProjectRef } from '../shared/model'
 import type { CheckInput, check } from '../runtime/preflight'
 import type { Check } from './agent-tools'
@@ -103,6 +104,7 @@ export function projectCheck(db: Storage, project: ProjectRef): Check {
     try {
       output = await buildGame(files, build)
     } catch (error) {
+      if (error instanceof ManifestError) return error.message
       const errors = (error as BuildFailure).errors
       if (!errors?.length) throw new PreviewUnavailable('后台编译器不可用，请检查 esbuild 安装。')
       return errors

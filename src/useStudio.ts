@@ -100,7 +100,8 @@ export function useStudio() {
   const [editorKey, setEditorKey] = useState(0)
   const viewer = useRef<{ stop: () => void; detach: () => void; remember: () => void } | null>(null)
   const bits = useView((s) => s.bits)
-  const dirty = !!draft && JSON.stringify(draft) !== JSON.stringify(p?.files)
+  const workspace = p?.agentDraft?.files ?? p?.files
+  const dirty = !!draft && JSON.stringify(draft) !== JSON.stringify(workspace)
   const busy = !!job || switching
   // 带编号的 AI 任务由服务端提交，切换页面只需断开进度订阅。手动保存仍依赖当前页面。
   const navigationLocked = switching || (!!job && !job.runId)
@@ -213,7 +214,14 @@ export function useStudio() {
       path: 'App.tsx',
       modal: null,
       phone: false,
-      chat: !next.revision || !!next.paused || !!active || !!pending || !!restored || !!settled,
+      chat:
+        !next.revision ||
+        !!next.agentDraft ||
+        !!next.paused ||
+        !!active ||
+        !!pending ||
+        !!restored ||
+        !!settled,
       expanded: false,
     })
     await previewProject(next)
@@ -500,13 +508,14 @@ export function useStudio() {
         if (viewer.current !== session) return
         signal.throwIfAborted()
         if ('stopped' in result) {
-          const stopped = result.stopped.task
+          const { task: stopped, agentDraft } = result.stopped
           if (stopped) {
             writeComposer(project)
             setProject((prev) => {
               if (!prev || prev.stopped?.some((item) => item.id === stopped.id)) return prev
               return {
                 ...prev,
+                agentDraft: agentDraft ?? prev.agentDraft,
                 stopped: [...(prev.stopped ?? []), stopped],
                 conversation: [...prev.conversation, { kind: 'stopped', id: stopped.id }],
               }
@@ -515,7 +524,7 @@ export function useStudio() {
             if (!promptRef.current) setPrompt(inputText)
             setInterrupted(taskState())
           }
-          setToast('已停止，之前的版本仍可使用')
+          setToast(agentDraft ? '已停止，继续对话会沿用草稿' : '已停止，之前的版本仍可使用')
           return
         }
         if ('sync' in result) {
@@ -534,12 +543,14 @@ export function useStudio() {
           if (fresh.revision === project.revision && !fresh.paused && !stopped)
             throw Error('原任务已结束，未找到结果。已保留输入。')
           writeComposer(project)
-          accept(fresh)
+          accept(fresh, !!stopped && fresh.revision === project.revision)
           setSelectedSkills([])
           if (fresh.paused || stopped) {
             bits({ expanded: false, chat: true })
             return
           }
+          // 新版本需异步编译，不能把上一版的代码先挂进新版预览再启动第二次。
+          setBundle(undefined)
           setReady(false)
           const preview = checked as { files: string; bundle: Bundle } | undefined
           try {
@@ -586,6 +597,7 @@ export function useStudio() {
         actions: savedActions(steps),
         request: label,
         revision: project.revision,
+        draftId: project.agentDraft?.id,
         aspectRatio: project.aspectRatio,
       })
       accept(saved)
@@ -708,21 +720,24 @@ export function useStudio() {
     refresh,
     load,
     stop,
-    files: draft || p?.files || {},
+    files: draft ?? workspace ?? {},
     onReady: () => {
       setReady(true)
       setFailure('')
     },
     fail: setFailure,
     edit: (path: string, value: string) =>
-      setDraft((prev) => (!p?.revision && !value ? undefined : { ...(prev || p?.files), [path]: value })),
+      setDraft((prev) =>
+        !p?.revision && !p?.agentDraft && !value ? undefined : { ...(prev ?? workspace), [path]: value },
+      ),
     reset: () => {
       setDraft(undefined)
       setEditorKey((v) => v + 1)
       setError('')
     },
     save: () => {
-      if (draft && p && !busy) void run(p, '手动修改源码', { manual: draft })
+      const manual = draft ?? p?.agentDraft?.files
+      if (manual && p && !busy) void run(p, dirty ? '手动修改源码' : '保存工作草稿', { manual })
     },
     data: () => setEpoch((v) => v + 1),
   }

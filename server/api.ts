@@ -12,6 +12,7 @@ import { AgentRun } from './agent-run'
 import { PreviewUnavailable, projectCheck } from './agent-check'
 import { ClientError, type Storage } from './storage'
 import { skillChange, skillId } from '../shared/skills'
+import { communityRequest } from '../shared/community'
 import {
   aspectRatioSchema,
   releaseSchema,
@@ -24,6 +25,12 @@ import {
   type AgentCheck,
   type ProjectRef,
 } from '../shared/model'
+
+const roundStartsPerMinute = 30
+const communityPayload = z.strictObject({
+  revision: z.number().int().positive(),
+  request: communityRequest,
+})
 
 export function api(db: Storage, transport?: typeof fetch, createCheck = projectCheck) {
   const app = new Hono<{
@@ -133,6 +140,13 @@ export function api(db: Storage, transport?: typeof fetch, createCheck = project
       .parse(await c.req.json())
     await db.games.activity((await db.games.player(c.get('owner'))).id, c.req.param('id'), action, value)
     return c.json({ ok: true })
+  })
+  app.post('/api/games/:id/community', async (c) => {
+    const { revision, request } = communityPayload.parse(await c.req.json())
+    const owner = c.get('owner')
+    if (request.op === 'start') rate('rounds:' + owner, roundStartsPerMinute)
+    const player = await db.games.player(owner)
+    return c.json(await db.community(c.req.param('id'), player.id, revision, request))
   })
   app.post('/api/games/:id/data', async (c) => {
     const game = c.req.param('id')
@@ -272,7 +286,10 @@ export function api(db: Storage, transport?: typeof fetch, createCheck = project
   app.post('/api/projects/:id/save', async (c) => {
     if (current(c.get('owner'), c.get('project').id))
       throw new ClientError('项目正在生成，暂时不能覆盖版本。', 409)
-    const p = await db.save(c.get('project'), commitSchema.parse(await c.req.json()))
+    const { draftId, ...commit } = commitSchema
+      .extend({ draftId: z.string().uuid().optional() })
+      .parse(await c.req.json())
+    const p = await db.save(c.get('project'), commit, draftId)
     sessions.discard(c.get('scope'))
     return c.json(await db.detail(p))
   })
@@ -290,6 +307,8 @@ export function api(db: Storage, transport?: typeof fetch, createCheck = project
       throw new ClientError('画面比例已更新，请刷新后再生成。', 409)
     if (p.revision !== input.revision) throw new ClientError('版本已更新，请刷新项目。', 409)
     const key = c.get('owner')
+    if (p.agentDraft && (input.local || !enabled || !input.runId))
+      throw new ClientError('当前项目有工作草稿，请使用模型工作台继续。', 409)
     if (input.skills?.length && (input.resume || input.local || !enabled))
       throw new ClientError('请在新建的模型任务中选择 Skill。')
     const hasReply = input.hasReply === true || input.prompt !== '继续'
@@ -369,6 +388,7 @@ export function api(db: Storage, transport?: typeof fetch, createCheck = project
               aspectRatio: p.aspectRatio,
               actions: run.state.actions,
             }),
+            p.agentDraft?.id,
           )
           await send({ type: 'sync' })
         } else {
@@ -383,11 +403,12 @@ export function api(db: Storage, transport?: typeof fetch, createCheck = project
           if (resumable) {
             const { id, request, replies, actions } = run.state
             const stopped = { id, request, replies, actions, revision: p.revision }
+            const work = task.phase === 'execute' ? task.checkpoint(id) : undefined
             try {
-              await db.recordStop(p, stopped)
-              await send({ type: 'stopped', task: stopped })
+              await db.recordStop(p, stopped, work)
+              await send({ type: 'stopped', task: stopped, agentDraft: work ?? p.agentDraft })
             } catch {
-              await send({ type: 'error', text: '任务已停止，但未能写入对话记录。输入已恢复。' })
+              await send({ type: 'error', text: '任务已停止，但未能保存本次进度。输入已保留。' })
             }
           } else await send({ type: 'stopped' })
         } else if (e instanceof Pause || (resumable && !run.saving)) {

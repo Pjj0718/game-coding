@@ -1,6 +1,13 @@
 import { readFileSync } from 'node:fs'
 import type { Draft, Project, Generation, Template } from '../shared/model'
 import { ClientError } from './storage'
+import { readCommunity, type CommunityRules } from '../shared/community'
+
+const ruleCache = new Map<Template, CommunityRules | undefined>()
+export function builtinRules(name: Template) {
+  if (!ruleCache.has(name)) ruleCache.set(name, readCommunity(example(name).files))
+  return ruleCache.get(name)
+}
 
 function date(days: number) {
   const now = new Date(Date.now() + 8 * 3600000)
@@ -17,6 +24,7 @@ export function example(name: Template) {
   if (name === 'jump' || name === 'tide' || name === 'pairs') {
     for (const path of ['App.tsx', 'styles.css'])
       files[path] = readFileSync('examples/' + name + '/' + path, 'utf8')
+    if (name === 'pairs') files['platform.json'] = readFileSync('examples/pairs/platform.json', 'utf8')
     return {
       name: games[name][0],
       files,

@@ -133,6 +133,11 @@ function StudioApp() {
               <CircleAlert />
               任务未完成
             </>
+          ) : p.agentDraft ? (
+            <>
+              <CloudCheck />
+              草稿已保存
+            </>
           ) : (
             <>
               <CloudCheck />
@@ -338,7 +343,9 @@ function StudioApp() {
                             ? '准备预览'
                             : p.paused
                               ? '任务已暂停'
-                              : '游戏预览'}
+                              : p.agentDraft
+                                ? '工作草稿已保留'
+                                : '游戏预览'}
                       </h2>
                       <p role="status">
                         {s.job
@@ -347,7 +354,9 @@ function StudioApp() {
                             ? '保存代码后即可在这里试玩。'
                             : p.paused
                               ? '请在对话中继续任务，检查通过后即可预览。'
-                              : '描述玩法，或切换到代码开始编写。'}
+                              : p.agentDraft
+                                ? '可以继续对话或查看代码，通过检查并保存后即可试玩。'
+                                : '描述玩法，或切换到代码开始编写。'}
                       </p>
                       {!s.job && (
                         <button
@@ -362,7 +371,7 @@ function StudioApp() {
                           ) : (
                             <>
                               <Sparkles />
-                              {p.paused ? '回到对话' : '描述游戏'}
+                              {p.paused || p.agentDraft ? '回到对话' : '描述游戏'}
                             </>
                           )}
                         </button>
@@ -382,12 +391,12 @@ function StudioApp() {
           {tab === 'data' && <DataPanel key={p.id} id={p.id} epoch={s.dataEpoch} store={boot.store} />}
           <CodePanel
             visible={tab === 'code' && !showChatOnly}
-            key={p.id + '-' + s.editorKey + '-' + p.revision}
+            key={p.id + '-' + s.editorKey + '-' + p.revision + '-' + (p.agentDraft?.id ?? '')}
             p={p}
             files={s.files}
             current={path}
             select={(path) => bits({ path })}
-            change={(value) => s.edit(path, value)}
+            change={s.edit}
             run={s.save}
             reset={s.reset}
             dirty={s.dirty}

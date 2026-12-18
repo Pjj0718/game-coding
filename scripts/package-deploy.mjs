@@ -17,6 +17,7 @@ const files = [
   'scripts/runtime.ts',
   'scripts/run-server.sh',
   'scripts/package-deploy.mjs',
+  'examples/pairs/platform.json',
   'server/tokenizer/flash.json.gz',
   'server/tokenizer/LICENSE',
   'docs/部署方案.md',

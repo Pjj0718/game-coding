@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { mkdirSync, mkdtempSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync } from 'node:fs'
 import { test } from 'node:test'
 import { PGlite } from '@electric-sql/pglite'
 import { AgentTask } from '../server/agent-context'
@@ -116,6 +116,10 @@ test('模型按条件发现多个自动 Skill，正文仅匹配后读取，手�
       const names = body.tools.map((t: { function: { name: string } }) => t.function.name)
       if (requests.length === 1) {
         assert.deepEqual(names, ['select_skills'])
+        assert.equal(
+          body.messages[0].content.trim(),
+          readFileSync('server/prompts/skill-matcher.md', 'utf8').trim(),
+        )
         return reply(['select_skills', { ids: [3, 2, 3] }])
       }
       assert(!names.includes('select_skills'))

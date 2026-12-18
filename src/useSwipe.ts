@@ -5,7 +5,12 @@ type Motion = { direction: number; offset: number; settling: boolean }
 const idle: Motion = { direction: 0, offset: 0, settling: false }
 const slideMs = 230
 
-export function useSwipe(key: string, enabled: boolean, change: (step: number) => void) {
+export function useSwipe(
+  key: string,
+  enabled: boolean,
+  canMove: (step: number) => boolean,
+  change: (step: number) => void,
+) {
   const surface = useRef<HTMLElement>(null)
   const [motion, move] = useState(idle)
   const direction = useRef(0)
@@ -15,6 +20,8 @@ export function useSwipe(key: string, enabled: boolean, change: (step: number) =
   enabledRef.current = enabled
   const changeRef = useRef(change)
   changeRef.current = change
+  const canMoveRef = useRef(canMove)
+  canMoveRef.current = canMove
   useLayoutEffect(() => {
     direction.current = 0
     move(idle)
@@ -25,6 +32,12 @@ export function useSwipe(key: string, enabled: boolean, change: (step: number) =
   }, [key, enabled])
   function settle(step: number) {
     if (!enabledRef.current || timer.current !== undefined) return
+    if (step && !canMoveRef.current(step)) {
+      direction.current = 0
+      move(idle)
+      changeRef.current(step)
+      return
+    }
     const dir = step || direction.current
     if (!dir) return
     const duration = matchMedia('(prefers-reduced-motion: reduce)').matches ? 0 : slideMs
@@ -56,6 +69,11 @@ export function useSwipe(key: string, enabled: boolean, change: (step: number) =
     if (timer.current !== undefined) return
     if (action === 'drag') {
       const dir = -Math.sign(n) || direction.current
+      if (!canMoveRef.current(dir)) {
+        direction.current = 0
+        move(idle)
+        return
+      }
       direction.current = dir
       move({ direction: dir, offset: n, settling: false })
     } else if (action === 'up' || action === 'next') settle(1)

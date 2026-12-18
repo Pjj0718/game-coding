@@ -53,6 +53,53 @@ function score(g: Game) {
   return (g.following ? 30 : 0) + (g.played ? 0 : 12) + Math.min(10, Math.log2(1 + g.likes) * 2)
 }
 
+// 以发布 ID 判重，保留第一次出现的位置。同名的不同作品仍可正常浏览。
+function unseenGames(items: Game[], known?: Iterable<string>) {
+  const seen = new Set(known)
+  return items.filter((game) => {
+    if (seen.has(game.id)) return false
+    seen.add(game.id)
+    return true
+  })
+}
+
+function ZoomButton({ focus, toggle }: { focus: boolean; toggle: () => void }) {
+  const tap = useRef<React.Touch | null>(null)
+  function matches(t: React.Touch) {
+    const start = tap.current
+    return (
+      start &&
+      start.identifier === t.identifier &&
+      Math.hypot(t.clientX - start.clientX, t.clientY - start.clientY) < 9
+    )
+  }
+  return (
+    <button
+      className="gc-zoom"
+      aria-label={focus ? '退出全屏' : '全屏'}
+      onClick={toggle}
+      onTouchStart={(e) => {
+        tap.current = e.touches.length === 1 ? e.touches[0] : null
+      }}
+      onTouchMove={(e) => {
+        if (!matches(e.changedTouches[0])) tap.current = null
+      }}
+      onTouchCancel={() => {
+        tap.current = null
+      }}
+      onTouchEnd={(e) => {
+        // 快速滑动后浏览器有时不合成 click。轻点在抬手时处理，阻止随后再切换一次。
+        if (e.cancelable) e.preventDefault()
+        if (!e.touches.length && matches(e.changedTouches[0])) toggle()
+        tap.current = null
+      }}
+    >
+      <i>{focus ? <Minimize /> : <Maximize />}</i>
+      {focus ? '退出' : '全屏'}
+    </button>
+  )
+}
+
 function Ambience({ game, src }: { game: Game; src?: string }) {
   const [layers, show] = useState<{ id: string; src: string; ratio: Game['aspectRatio'] }[]>([])
   useEffect(() => {
@@ -126,8 +173,9 @@ export default function Home({ s }: { s: Studio }) {
     setError('')
     setLoading(true)
     api<Game[]>('/api/games')
-      .then((data) => {
+      .then((items) => {
         if (!active) return
+        const data = unseenGames(items)
         order.current = new Map([...data].sort((a, b) => score(b) - score(a)).map((g, i) => [g.id, i]))
         setGames(data)
         const requested = route().id
@@ -156,7 +204,9 @@ export default function Home({ s }: { s: Studio }) {
     window.addEventListener('popstate', onBack)
     return () => window.removeEventListener('popstate', onBack)
   }, [])
-  const adjacent = (step: number) => feed[(index + step + feed.length) % feed.length]
+  const adjacent = (step: number) => feed[index + step]
+  const hasNext = index + 1 < feed.length
+  const hasPrevious = index > 0
   const {
     surface,
     style,
@@ -164,18 +214,43 @@ export default function Home({ s }: { s: Studio }) {
     swap,
     direction,
   } = useSwipe(
-    page + '/' + current?.id,
+    page + '/' + query + '/' + current?.id,
     !loading && !error && !focus && inFeed && feed.length > 1 && !profile && !copy,
-    (step) => go(page, adjacent(step).id, true, true),
+    (step) => !!adjacent(step),
+    (step) => {
+      const target = adjacent(step)
+      if (target) go(page, target.id, true, true)
+      else s.setToast(step > 0 ? '已经是最后一款游戏了' : '已经是第一款游戏了')
+    },
   )
   const playing = inFeed && !loading && !error && current
-  const art = useFeedArt(
-    player.id,
-    playing || undefined,
-    playing && feed.length > 1 ? adjacent(1) : undefined,
-    playing && feed.length > 2 ? adjacent(-1) : undefined,
-  )
+  const art = useFeedArt(player.id, playing ? feed : [], index)
   const artwork = playing ? art.poster(playing) : undefined
+  // 列表接口返回全部作品。还剩两款时补查新发布的作品，原有游戏的位置和互动状态都不变。
+  const checkedTails = useRef(new Map<Page, string>())
+  const tail = playing && !query && index > 0 && feed.length - index <= 3 ? feed.at(-1)?.id : undefined
+  useEffect(() => {
+    if (!tail || checkedTails.current.get(page) === tail) return
+    const controller = new AbortController()
+    api<Game[]>('/api/games', undefined, controller.signal)
+      .then((items) => {
+        if (controller.signal.aborted) return
+        checkedTails.current.set(page, tail)
+        const extra = unseenGames(
+          items.filter((g) => g.active),
+          order.current.keys(),
+        )
+        if (!extra.length) return
+        for (const g of [...extra].sort((a, b) => score(b) - score(a))) {
+          order.current.set(g.id, order.current.size)
+        }
+        setGames((old) => [...old, ...extra])
+      })
+      .catch(() => {
+        // 预取失败时仍可浏览已有作品，再次进入末尾时重试。
+      })
+    return () => controller.abort()
+  }, [page, tail])
   const keys = useEffectEvent((e: KeyboardEvent) => {
     if (profile || copy || document.querySelector('dialog[open]')) return
     if (e.key === 'Escape') {
@@ -259,6 +334,7 @@ export default function Home({ s }: { s: Studio }) {
     ['skills', 'Skill 广场', Blocks],
     ['mine', '我的', UserRound],
   ] as const
+  const zoom = <ZoomButton focus={focus} toggle={() => expand(!focus)} />
   return (
     <div className={'arcade' + (focus ? ' gc-focus' : '')}>
       <aside className="gc-sidebar">
@@ -307,6 +383,8 @@ export default function Home({ s }: { s: Studio }) {
       </aside>
       <div className="gc-main">
         {playing && <Ambience game={playing} src={artwork} />}
+        {/* 手机按钮常驻滑动轨道外，避免 transform 改变 fixed 定位的参照物。 */}
+        {playing && zoom}
         <header className={'gc-bar' + (menu ? ' searching' : '')}>
           <div className="gc-tabs">
             {skills ? (
@@ -404,7 +482,7 @@ export default function Home({ s }: { s: Studio }) {
         ) : (
           <main className="gc-stream" aria-label="单人游戏推荐流" ref={surface}>
             <div className="gc-track" style={style}>
-              {(direction && feed.length > 1 ? [0, direction] : [0]).map((step) => {
+              {(direction && adjacent(direction) ? [0, direction] : [0]).map((step) => {
                 const item = adjacent(step)
                 const size = ratioValue(item.aspectRatio)
                 return (
@@ -449,14 +527,7 @@ export default function Home({ s }: { s: Studio }) {
                             </i>
                             分享
                           </button>
-                          <button
-                            className="gc-zoom"
-                            aria-label={focus ? '退出全屏' : '全屏'}
-                            onClick={() => expand(!focus)}
-                          >
-                            <i>{focus ? <Minimize /> : <Maximize />}</i>
-                            {focus ? '退出' : '全屏'}
-                          </button>
+                          {zoom}
                         </div>
                       </section>
                       <footer className="gc-caption">
@@ -488,7 +559,7 @@ export default function Home({ s }: { s: Studio }) {
                 )
               })}
             </div>
-            {feed.length > 1 && ratioValue(current.aspectRatio) >= 0.75 && (
+            {hasNext && ratioValue(current.aspectRatio) >= 0.75 && (
               <button className="gc-swipe" onClick={() => swap(1)}>
                 <ChevronsUp />
                 上滑切换游戏
@@ -496,10 +567,20 @@ export default function Home({ s }: { s: Studio }) {
             )}
             {feed.length > 1 && (
               <div className="gc-switch">
-                <button title="上一个游戏" aria-label="上一个游戏" onClick={() => swap(-1)}>
+                <button
+                  disabled={!hasPrevious}
+                  title="上一个游戏"
+                  aria-label="上一个游戏"
+                  onClick={() => swap(-1)}
+                >
                   <ChevronUp />
                 </button>
-                <button title="下一个游戏" aria-label="下一个游戏" onClick={() => swap(1)}>
+                <button
+                  disabled={!hasNext}
+                  title="下一个游戏"
+                  aria-label="下一个游戏"
+                  onClick={() => swap(1)}
+                >
                   <ChevronDown />
                 </button>
               </div>

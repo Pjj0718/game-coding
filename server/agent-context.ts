@@ -1,7 +1,7 @@
 import { Tokenizer } from '@huggingface/tokenizers'
 import { readFileSync } from 'node:fs'
 import { gunzipSync } from 'node:zlib'
-import type { AgentPhase, Files, Project, TaskReply } from '../shared/model'
+import type { AgentDraft, AgentPhase, Files, Project, TaskReply } from '../shared/model'
 import type { SkillCandidate, SkillInstruction } from '../shared/skills'
 import { config } from './model-config'
 import { ClientError } from './storage'
@@ -34,9 +34,9 @@ export function prefixWithin(text: string, fits: (part: string) => boolean) {
 }
 
 type Observation = { tool: string; result: unknown; path?: string }
-type CheckState = 'unchecked' | 'built' | 'previewed' | 'failed'
+type CheckState = AgentDraft['check']
 type HistoryTurn = {
-  kind: 'chat' | 'analysis' | 'version'
+  kind: 'chat' | 'analysis' | 'version' | 'stopped'
   request: string
   clarifications?: TaskReply[]
   result: string
@@ -76,12 +76,32 @@ export class AgentTask {
   ) {
     this.skills = [...(library?.manual ?? [])]
     this.candidates = library?.automatic ?? []
-    this.files = { ...base.files }
-    this.inline = { ...base.files }
+    const work = base.agentDraft
+    this.files = { ...(work?.files ?? base.files) }
+    this.inline = { ...this.files }
+    // 保留检查证据，但跨任务不能沿用检查通过凭证。提交前必须重新预检。
+    if (work) {
+      this.plan = [...work.plan]
+      this.diagnostic = work.diagnostic
+    }
     // 按项目对话的时间顺序取最近几轮，历史预览和旧版本的父子关系不参与筛选。
     const versions = new Map(base.versions.map((v) => [v.revision, v]))
+    const stopped = new Map(base.stopped?.map((s) => [s.id, s]))
+    // 旧版只有停止记录，没有对应的工作草稿，不能把它当成当前未完成的需求。
+    let followingDraft = false
     for (const entry of base.conversation) {
-      if (entry.kind === 'stopped') continue
+      if (entry.kind === 'stopped') {
+        if (work && entry.id === work.firstRunId) followingDraft = true
+        const item = stopped.get(entry.id)
+        if (followingDraft && item?.revision === base.revision)
+          this.history.push({
+            kind: 'stopped',
+            request: item.request,
+            clarifications: item.replies.length ? item.replies : undefined,
+            result: '任务已停止，未提交版本。实际进度以当前工作区为准。',
+          })
+        continue
+      }
       const turn = entry.kind === 'version' ? versions.get(entry.revision) : entry
       if (!turn || ('mode' in turn && turn.mode === 'restore')) continue
       this.history.push({
@@ -90,6 +110,19 @@ export class AgentTask {
         clarifications: turn.replies?.length ? turn.replies : undefined,
         result: 'answer' in turn ? turn.answer : turn.summary,
       })
+    }
+  }
+  checkpoint(id: string): AgentDraft {
+    return {
+      id,
+      firstRunId: this.base.agentDraft?.firstRunId ?? id,
+      revision: this.base.revision,
+      goal: this.base.agentDraft?.goal ?? this.request,
+      files: { ...this.files },
+      changes: this.changes(),
+      plan: [...this.plan],
+      check: this.check,
+      diagnostic: this.diagnostic,
     }
   }
   get canSelectSkills() {
@@ -178,9 +211,17 @@ export class AgentTask {
     this.observations.push({ tool, result, path })
   }
   private render(deciding: boolean) {
+    const prior = this.base.agentDraft
+    // 只给分流轮次提供需求和进度概况，不在这里泄露源码、工具结果或完整的操作记录。
+    const work = prior && {
+      goal: prior.goal,
+      previousCheck: prior.check,
+      changedFiles: Object.keys(prior.changes).length,
+    }
     if (deciding)
       return JSON.stringify({
         request: this.request,
+        work,
         clarifications: this.answers,
         project: {
           name: this.base.name,
@@ -191,6 +232,7 @@ export class AgentTask {
       })
     return JSON.stringify({
       request: this.request,
+      work,
       clarifications: this.answers,
       skills:
         this.phase !== 'analysis' && this.skills.length

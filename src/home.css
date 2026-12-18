@@ -230,7 +230,8 @@ button .pixel-avatar,
 .gc-search input::placeholder {
   color: #91909f;
 }
-.gc-mobile-search {
+.gc-mobile-search,
+.gc-main > .gc-zoom {
   display: none;
 }
 .gc-stream {
@@ -504,6 +505,12 @@ button .pixel-avatar,
 .gc-switch svg {
   width: 22px;
   height: 22px;
+}
+.gc-stream .gc-switch button:disabled {
+  opacity: 0.35;
+  cursor: default;
+  background: #ffffff0c;
+  transform: none;
 }
 .gc-caption {
   display: grid;
@@ -1164,19 +1171,34 @@ button .pixel-avatar,
     font-size: 11px;
     padding: 4px 8px;
   }
-  .gc-actions .gc-zoom,
-  .gc-focus .gc-zoom {
+  .gc-actions .gc-zoom {
+    display: none;
+  }
+  .gc-main > .gc-zoom {
+    display: inline-flex;
     position: fixed;
     right: 55px;
     top: 10px;
-    bottom: auto;
     z-index: 4;
+    width: 34px;
+    height: 34px;
+    font-size: 0;
+    gap: 0;
+  }
+  .gc-main > .gc-zoom i {
+    display: grid;
+    place-items: center;
+    border-radius: 50%;
+  }
+  .gc-main > .gc-zoom svg {
+    width: 20px;
+    height: 20px;
   }
   .gc-focus .gc-zoom {
     right: 12px;
   }
   .gc-focus .gc-actions {
-    position: fixed;
+    display: none;
   }
   .arcade:has(.searching) .gc-zoom {
     display: none;
@@ -1249,7 +1271,7 @@ button .pixel-avatar,
   .gc-caption {
     gap: 4px;
   }
-  .gc-actions .gc-zoom {
+  .gc-main > .gc-zoom {
     top: 4px;
   }
 }
