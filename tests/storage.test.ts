@@ -106,6 +106,7 @@ test('guest access, CRUD, stale edits, restart persistence and project isolation
   const req = {
     revision: 1,
     request: '修改文件',
+    replies: [{ question: '', answer: '先保留第一关' }],
     summary: '测试快照',
     files: { 'App.tsx': 'export default function App(){return <p>2</p>}' },
     mode: 'manual',
@@ -118,6 +119,13 @@ test('guest access, CRUD, stale edits, restart persistence and project isolation
   )
   await db.close()
   const again = await openStorage('', directory)
+  const restored = (await (
+    await api(again).request('http://127.0.0.1/api/' + prefix + 'view', {
+      headers: { host: '127.0.0.1', cookie: guest, 'x-forma': '1' },
+    })
+  ).json()) as Project
+  assert.deepEqual(restored.versions[0].replies, req.replies)
+  assert.deepEqual(restored.versions[1].replies, [])
   const record = await api(again).request('http://127.0.0.1/api/' + prefix + 'records', {
     headers: { host: '127.0.0.1', cookie: guest, 'x-forma': '1' },
   })

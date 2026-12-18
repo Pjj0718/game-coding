@@ -510,6 +510,21 @@ textarea {
   word-break: break-all;
 }
 .task-plan,
+.chat-reply > p {
+  margin-bottom: 14px;
+}
+.pause-steps {
+  margin: 8px 0;
+  color: var(--muted);
+  font-size: 13px;
+}
+.pause-steps summary {
+  cursor: pointer;
+}
+.pause-steps ol {
+  padding-left: 20px;
+  margin: 6px 0 10px;
+}
 .paused-task {
   padding: 12px 14px;
   background: var(--panel);

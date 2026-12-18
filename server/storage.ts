@@ -63,7 +63,7 @@ export async function openStorage(
   }
   async function detail(p: ProjectRef): Promise<Project> {
     const versions =
-      await query<Version>(sql`SELECT revision,request,summary,mode,actions,created FROM forma_versions
+      await query<Version>(sql`SELECT revision,request,replies,summary,mode,actions,created FROM forma_versions
       WHERE project_id=${p.id} AND revision<=${p.revision} ORDER BY revision DESC LIMIT 50`)
     return { ...p, versions, files: p.revision ? await snapshot(p, p.revision) : {} }
   }
@@ -102,8 +102,8 @@ export async function openStorage(
       UPDATE forma_projects SET revision=revision+1,updated=now(),name=${p.revision === 0 && value.title ? value.title : p.name}
       WHERE id=${p.id} AND revision=${value.revision} AND aspect_ratio IS NOT DISTINCT FROM ${p.aspectRatio} RETURNING ${ref}
     ), saved AS (
-      INSERT INTO forma_versions(project_id,revision,request,summary,files,mode,actions)
-      SELECT id,revision,${value.request},${value.summary},${JSON.stringify(value.files)}::jsonb,${value.mode},${JSON.stringify(value.actions)}::jsonb
+      INSERT INTO forma_versions(project_id,revision,request,replies,summary,files,mode,actions)
+      SELECT id,revision,${value.request},${JSON.stringify(value.replies ?? [])}::jsonb,${value.summary},${JSON.stringify(value.files)}::jsonb,${value.mode},${JSON.stringify(value.actions)}::jsonb
       FROM changed
     ) SELECT * FROM changed`)
     if (!next) throw new ClientError('项目已经在别处更新，请刷新后继续。', 409)

@@ -1,7 +1,7 @@
 import { Tokenizer } from '@huggingface/tokenizers'
 import { readFileSync } from 'node:fs'
 import { gunzipSync } from 'node:zlib'
-import type { Files, Project } from '../shared/model'
+import type { Files, Project, TaskReply } from '../shared/model'
 import type { SkillCandidate, SkillInstruction } from '../shared/skills'
 import { config } from './model-config'
 import { ClientError } from './storage'
@@ -57,7 +57,9 @@ export class AgentTask {
   private excerpts: Files = {}
   private nextOffsets: Record<string, number> = {}
   private compacted = false
-  private answers: { question: string; answer: string }[] = []
+  // 上下文压缩只裁剪发给模型的副本，保留用户实际发送过的全部补充。
+  readonly replies: TaskReply[] = []
+  private answers: TaskReply[] = []
   plan: string[] = []
   check: CheckState = 'unchecked'
   diagnostic = ''
@@ -129,7 +131,9 @@ export class AgentTask {
     this.diagnostic = ''
   }
   answer(question: string, answer: string, library = this.library) {
-    this.answers.push({ question, answer })
+    const turn = { question, answer }
+    this.replies.push(turn)
+    this.answers.push(turn)
     if (!answer.trim() || answer.trim() === '继续') return
     this.library = library
     const loaded = new Set(this.skills.map((skill) => skill.id))

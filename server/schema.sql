@@ -17,6 +17,8 @@ CREATE TABLE IF NOT EXISTS forma_versions (
   created timestamptz NOT NULL DEFAULT now(),
   PRIMARY KEY(project_id,revision)
 );
+-- 版本按原始需求与后续问答分开保存，已有版本默认没有补充消息。重复执行不影响原数据。
+ALTER TABLE forma_versions ADD COLUMN IF NOT EXISTS replies jsonb NOT NULL DEFAULT '[]'::jsonb;
 CREATE TABLE IF NOT EXISTS forma_records (
   id text PRIMARY KEY,
   project_id text NOT NULL REFERENCES forma_projects(id) ON DELETE CASCADE,

@@ -31,8 +31,38 @@ let index = 0,
   waiting = false,
   cancelled = false
 const diagnostics: string[] = []
+const initialRequest = '创建一个横版跑酷游戏'
+const followup = '先实现跳跃和收集星星，保留之前的草稿。'
+let releaseFollowup!: () => void
+const holdFollowup = new Promise<void>((resolve) => {
+  releaseFollowup = resolve
+})
+let recoveryRounds = 0
+let renewed = false
 const transport: typeof fetch = async (_url, init) => {
-  const ctx = JSON.parse(JSON.parse(String(init?.body)).messages[1].content)
+  const body = JSON.parse(String(init?.body))
+  const ctx = JSON.parse(body.messages[1].content)
+  const names = body.tools.map((t: { function: { name: string } }) => t.function.name)
+  if (ctx.request === initialRequest) {
+    ++recoveryRounds
+    if (recoveryRounds <= 6) return reply(['list_files', {}])
+    assert.deepEqual(
+      ctx.clarifications.map((c: { answer: string }) => c.answer),
+      [followup],
+    )
+    if (recoveryRounds <= 13) {
+      assert.deepEqual(names.sort(), ['ask_user', 'write_file'])
+      assert.match(ctx.strategy, /App.tsx/)
+      if (recoveryRounds === 7) await holdFollowup
+      // 模拟补充已收到，但模型连续返回缺少文件内容的指令，导致第二次暂停。
+      if (recoveryRounds <= 12) return reply(['write_file', { path: appPath }])
+      return reply(write)
+    }
+    assert(names.includes('finish'))
+    assert.equal(ctx.strategy, '')
+    renewed = true
+    return reply(finish)
+  }
   if (ctx.request === '停止测试') {
     waiting = true
     return new Promise((_resolve, reject) =>
@@ -49,7 +79,15 @@ const transport: typeof fetch = async (_url, init) => {
   if (ctx.request === '重复测试') {
     stalled++
     if (stalled <= 6) return reply(['list_files', {}])
-    return reply(edit('青山', '青山继续'), finish)
+    if (stalled === 7) {
+      assert.match(ctx.strategy, /目录/)
+      assert(!names.includes('list_files'))
+      assert(names.includes('edit_file'))
+      assert.deepEqual(ctx.clarifications, [])
+      return reply(edit('青山', '青山继续'))
+    }
+    assert(names.includes('list_files'))
+    return reply(finish)
   }
   if (ctx.request === '放弃测试') return reply(['ask_user', { question: '确定主题？' }])
   if (ctx.diagnostic) diagnostics.push(ctx.diagnostic)
@@ -126,6 +164,9 @@ try {
   assert.equal(index, 11)
   assert.equal(checks, 6)
   assert.equal((await project()).revision, 1)
+  assert.deepEqual((await project()).versions[0].replies, [
+    { question: '页面标题用什么？', answer: '青山' },
+  ])
   assert.equal(await page.locator('.composer .ratio-locked').innerText(), '16:9')
   assert.equal(await picker.count(), 0)
   console.log('OK · 11 轮模拟推理，真实浏览器 3 次编译失败、1 次启动失败，暂停追问、刷新、续跑后只保存 v1')
@@ -153,6 +194,38 @@ try {
   assert.equal((await project()).revision, 2)
   assert.deepEqual(errors, [])
   console.log('OK · 取消请求传播到模型，预览和 v2 均保留')
+  await page.context().clearCookies()
+  await page.goto(base)
+  await page.locator('.gc-create').click()
+  await send(initialRequest)
+  await text('继续任务').waitFor()
+  assert.match(await page.locator('.paused-task > p').innerText(), /反复查看.*目录/)
+  await page.locator('.pause-steps summary').click()
+  assert.match(await page.locator('.pause-steps ol').innerText(), /查看项目目录/)
+  const followupBubble = page.locator('.user-msg').filter({ hasText: followup })
+  const posted = page.waitForRequest((r) => r.url().endsWith('/generate'))
+  await send(followup)
+  assert.equal((await posted).postDataJSON().prompt, followup)
+  try {
+    await page.locator('.running .user-msg').filter({ hasText: followup }).waitFor()
+  } finally {
+    releaseFollowup()
+  }
+  await text('继续任务').waitFor()
+  assert.equal(recoveryRounds, 12)
+  assert.equal(await followupBubble.count(), 1)
+  assert.match(await page.locator('.paused-task > p').innerText(), /无法执行的工具指令/)
+  await page.reload()
+  await text('继续任务').waitFor()
+  assert.deepEqual(await page.locator('.thread .user-msg').allTextContents(), [initialRequest, followup])
+  await text('继续任务').click()
+  await frame.getByText('测试', { exact: true }).waitFor()
+  assert(renewed)
+  await page.reload()
+  await frame.getByText('测试', { exact: true }).waitFor()
+  assert.deepEqual(await page.locator('.thread .user-msg').allTextContents(), [initialRequest, followup])
+  assert.deepEqual(errors, [])
+  console.log('OK · 上箭头补充、二次暂停、刷新、空白继续及保存后重开都保留原始需求和补充消息')
 } catch (e) {
   console.error(
     { index, checks, saves, errors, diagnostics, stalled, waiting, cancelled },

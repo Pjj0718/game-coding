@@ -18,12 +18,18 @@ export const aspectRatioSchema = z.enum(['16:9', '9:16', '4:3', '3:4'])
 export type AspectRatio = z.infer<typeof aspectRatioSchema>
 export const defaultAspectRatio: AspectRatio = '9:16'
 export const maxVersionActions = 48
+const replySchema = z.object({
+  question: z.string().max(500),
+  answer: z.string().min(1).max(4000),
+})
+export type TaskReply = z.infer<typeof replySchema>
 export const commitSchema = z.object({
   revision: z.number().int().nonnegative(),
   aspectRatio: aspectRatioSchema.nullable().optional(),
   files: filesSchema,
   title: title.optional(),
   request: z.string().max(4000),
+  replies: z.array(replySchema).optional(),
   summary: z.string().max(1000),
   mode,
   actions: z.array(z.string().max(240)).max(maxVersionActions).default([]),
@@ -35,6 +41,8 @@ export const generateSchema = z.object({
   local: z.boolean().default(false),
   skills: skillRefs.optional(),
   resume: z.string().uuid().optional(),
+  // 明确区分在输入框发送“继续”和点击空白的继续按钮。兼容旧版客户端。
+  hasReply: z.boolean().optional(),
 })
 export const checkResultSchema = z.object({
   id: z.string().uuid(),
@@ -47,6 +55,8 @@ export type PausedTask = {
   reason: 'ask' | 'stalled' | 'time' | 'budget'
   message: string
   request: string
+  replies?: TaskReply[]
+  recentSteps?: string[]
   plan: string[]
   expires: number
 }
@@ -118,7 +128,13 @@ export type ProjectRef = {
 }
 export type Version = Omit<z.infer<typeof commitSchema>, 'files' | 'title'> & { created: string }
 export type Project = ProjectRef & { versions: Version[]; files: Files; paused?: PausedTask }
-export type Draft = { title?: string; files: Files; summary: string; mode: Version['mode'] }
+export type Draft = {
+  title?: string
+  files: Files
+  summary: string
+  mode: Version['mode']
+  replies?: TaskReply[]
+}
 export type Row = { id: string; collection: string; body: Record<string, unknown>; created: string }
 export type Generation = z.infer<typeof generateSchema>
 export type AgentUpdate = { type: 'step' | 'progress'; text: string } | { type: 'plan'; steps: string[] }

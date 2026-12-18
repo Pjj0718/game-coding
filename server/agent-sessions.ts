@@ -27,7 +27,7 @@ export class AgentSessions {
     }
     return entry.info
   }
-  pause(key: string, task: AgentTask, reason: Pause) {
+  pause(key: string, task: AgentTask, reason: Pause, recentSteps: string[] = []) {
     this.discard(key)
     const info: PausedTask = {
       skills: task.skills.map(({ id, revision, name }) => ({ id, revision, name })),
@@ -35,6 +35,8 @@ export class AgentSessions {
       reason: reason.reason,
       message: reason.message,
       request: task.request,
+      replies: [...task.replies],
+      recentSteps,
       plan: task.plan,
       expires: Date.now() + config.checkpointMs,
     }

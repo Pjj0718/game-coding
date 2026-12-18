@@ -22,6 +22,7 @@ import { FileIcon } from './panels'
 import { RatioPicker } from './RatioPicker'
 import { SkillPicker, SkillChips } from './SkillPicker'
 import { ModelMenu } from './ModelMenu'
+import type { TaskReply } from '../shared/model'
 
 export function Identity({ label }: { label?: string }) {
   return (
@@ -30,6 +31,25 @@ export function Identity({ label }: { label?: string }) {
       <b>game coding</b>
       {label && <small>{label}</small>}
     </div>
+  )
+}
+
+function Messages({ request, replies }: { request: string; replies?: TaskReply[] }) {
+  return (
+    <>
+      {request && <div className="user-msg">{request}</div>}
+      {replies?.map(({ question, answer }, index) => (
+        <div className="chat-reply" key={index}>
+          {question && (
+            <>
+              <Identity />
+              <p>{question}</p>
+            </>
+          )}
+          <div className="user-msg">{answer}</div>
+        </div>
+      ))}
+    </>
   )
 }
 
@@ -92,7 +112,7 @@ export function Chat({ s }: { s: Studio }) {
           const expanded = open === item.revision
           return (
             <div className="turn" key={item.revision}>
-              {item.request && <div className="user-msg">{item.request}</div>}
+              <Messages request={item.request} replies={item.replies} />
               <Identity
                 label={
                   {
@@ -191,7 +211,7 @@ export function Chat({ s }: { s: Studio }) {
         })}
         {s.job && (
           <div className="turn running">
-            <div className="user-msg">{s.job.label}</div>
+            <Messages request={s.job.label} replies={s.job.replies} />
             <Identity label="执行中" />
             {s.job.plan.length > 0 && (
               <ol className="task-plan">
@@ -216,10 +236,20 @@ export function Chat({ s }: { s: Studio }) {
         )}
         {p.paused && !s.job && (
           <div className="turn">
-            <div className="user-msg">{p.paused.request}</div>
+            <Messages request={p.paused.request} replies={p.paused.replies} />
             <Identity label={p.paused.reason === 'ask' ? '等待补充' : '已暂停'} />
             <div className="paused-task" role="status">
               <p>{p.paused.message}</p>
+              {!!p.paused.recentSteps?.length && (
+                <details className="pause-steps">
+                  <summary>查看暂停前的操作</summary>
+                  <ol>
+                    {p.paused.recentSteps.map((step, i) => (
+                      <li key={i}>{step}</li>
+                    ))}
+                  </ol>
+                </details>
+              )}
               {!!p.paused.skills?.length && (
                 <small>本次 Skill　{p.paused.skills.map((item) => item.name).join('、')}</small>
               )}
@@ -237,7 +267,7 @@ export function Chat({ s }: { s: Studio }) {
               <div>
                 {p.paused.reason !== 'ask' && (
                   <button className="primary small" disabled={s.busy} onClick={s.submit}>
-                    继续任务
+                    {s.prompt.trim() ? '发送补充并继续' : '继续任务'}
                   </button>
                 )}
                 <button className="outline small" disabled={s.busy} onClick={s.discardTask}>

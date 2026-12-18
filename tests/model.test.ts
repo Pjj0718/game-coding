@@ -222,6 +222,44 @@ test('stalls replan, then pause. An invalid path cannot change the project or pa
   assert.deepEqual(draft.files, {})
 })
 
+test('压缩上下文保留完整的对话记录，模型能读取最近一次补充', () => {
+  const task = new AgentTask(p, input.prompt)
+  const updates = Array.from({ length: 15 }, (_, i) => ({
+    question: '',
+    answer: String(i) + '修改'.repeat(1800),
+  }))
+  for (const { question, answer } of updates) task.answer(question, answer)
+  const ctx = task.prepare(3000)
+  assert(ctx.compacted)
+  assert(JSON.parse(ctx.prompt).clarifications.length < updates.length)
+  assert.deepEqual(JSON.parse(ctx.prompt).clarifications.at(-1), updates.at(-1))
+  assert.deepEqual(task.replies, updates)
+})
+
+test('输出被截断时明确提示拆分，不把模型未写完的内容当成成功', async () => {
+  const task = new AgentTask(p, input.prompt)
+  let attempts = 0
+  await assert.rejects(
+    generate(
+      p,
+      input,
+      controller().signal,
+      noop,
+      async () => {
+        attempts++
+        const sample = await reply().text()
+        return new Response(sample.replace('"finish_reason":"tool_calls"', '"finish_reason":"length"'), {
+          headers: { 'content-type': 'text/event-stream' },
+        })
+      },
+      { task, check: ok },
+    ),
+    (e) => e instanceof Pause && e.reason === 'stalled' && e.message.includes('输出上限'),
+  )
+  assert.equal(attempts, config.stallThreshold * 2)
+  assert.deepEqual(task.files, {})
+})
+
 test('time, cancellation and configurable CNY budget stop before the next request', async () => {
   let calls = 0
   const transport: typeof fetch = async () => {

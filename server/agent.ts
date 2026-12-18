@@ -23,10 +23,19 @@ const schemas = await Promise.all(
     },
   })),
 )
-const standardSchemas = schemas.filter((s) => Object.hasOwn(tools, s.function.name))
-const selectionSchemas = schemas.filter((s) => Object.hasOwn(selectionTools, s.function.name))
-let overhead: number | undefined
-let skillOverhead: number | undefined
+// 卡住后先做一次小而具体的修改，改动或检查成功后恢复全部工具。
+const firstFileTools = { write_file: tools.write_file, ask_user: tools.ask_user }
+const { list_files: _list, update_plan: _plan, apply_changes: _batch, ...repairTools } = tools
+const overhead = new Map<object, number>()
+function fixedInput(system: string, available: object) {
+  let count = overhead.get(available)
+  if (count === undefined) {
+    const enabled = schemas.filter((s) => Object.hasOwn(available, s.function.name))
+    count = inputTokens(system, '', enabled)
+    overhead.set(available, count)
+  }
+  return count
+}
 const progressChars = 280
 
 // This check is inside the transport, after the SDK has serialized all tool schemas.
@@ -73,12 +82,49 @@ class ProgressGuard {
       this.lastError = diagnostic
     }
     const n = Math.max(this.stalled, this.repeats, diagnostic ? this.sameError : 0)
-    if (n >= config.stallThreshold * 2)
-      throw new Pause('stalled', '仍未取得新进展。可补充要求或继续尝试，已保留草稿。')
-    if (n === config.stallThreshold) {
-      task.strategy = '连续操作没有进展。检查最近的具体错误，换一种方案，避免重复相同调用。'
+    if (n === config.stallThreshold || n >= config.stallThreshold * 2) {
+      const empty = !Object.keys(task.files).length
+      const cause =
+        this.sameError >= config.stallThreshold && diagnostic
+          ? '编译或预览反复遇到同一错误'
+          : this.repeats >= config.stallThreshold
+            ? repeatedAction(key)
+            : '连续多次操作未能修改文件或通过新检查'
+      task.strategy =
+        cause +
+        '。优先执行用户最新补充。' +
+        (empty
+          ? '目录为空，直接用 write_file 创建简短可运行的 App.tsx。先落实核心玩法，后续分文件小步扩展。'
+          : '依据已有文件和最近诊断，换一种方案。每次只修改一处，避免重复列目录、更新计划或整批重写。')
+      if (n >= config.stallThreshold * 2) {
+        const next = empty
+          ? '尚未写入文件，继续时将优先创建入口文件。'
+          : '已保留草稿，继续时将优先处理当前代码。'
+        throw new Pause('stalled', cause + '。' + next)
+      }
       await emit({ type: 'step', text: '检测到重复操作，尝试调整方案' })
     }
+  }
+}
+
+function repeatedAction(key: string) {
+  switch (key.split(':', 1)[0]) {
+    case 'list_files':
+      return '模型反复查看同一份目录'
+    case 'read_file':
+      return '模型反复读取同一段代码'
+    case 'search_code':
+      return '模型反复执行相同的代码搜索'
+    case 'update_plan':
+      return '模型反复更新同一份计划'
+    case 'length':
+      return '模型多次达到单次输出上限，工具指令未完成'
+    case 'invalid':
+      return '模型连续返回无法执行的工具指令'
+    case 'error':
+      return '工具多次返回相同错误'
+    default:
+      return '模型重复同一操作，未取得新进展'
   }
 }
 
@@ -123,9 +169,13 @@ export async function generate(
       if (Date.now() >= until) throw timeout()
       const matching = task.canSelectSkills
       const system = matching ? matcher : builder
-      const fixedTokens = matching
-        ? (skillOverhead ??= inputTokens(system, '', selectionSchemas))
-        : (overhead ??= inputTokens(system, '', standardSchemas))
+      const codingTools =
+        input.resume && task.strategy
+          ? Object.keys(task.files).length
+            ? repairTools
+            : firstFileTools
+          : tools
+      const fixedTokens = fixedInput(system, matching ? selectionTools : codingTools)
       const ctx = task.prepare(fixedTokens)
       if (ctx.compacted) await step('自动压缩上下文 · ' + ctx.before + ' → ' + ctx.count + ' tokens')
       const reserve = config.estimateCost(ctx.count, config.maxOutputTokens)
@@ -142,12 +192,13 @@ export async function generate(
       }
       const result = matching
         ? streamText({ ...request, tools: selectionTools })
-        : streamText({ ...request, tools })
+        : streamText({ ...request, tools: codingTools })
       const calls: Call[] = []
       let selection: number[] | undefined
       let size = 0,
         reported = 0,
         invalid = false,
+        truncated = false,
         spentThisRound = reserve
       for await (const part of result.fullStream) {
         active.throwIfAborted()
@@ -168,6 +219,7 @@ export async function generate(
           await emit({ type: 'progress', text: '正在生成 · ' + size + ' 字符' })
         }
         if (part.type === 'finish') {
+          truncated = part.finishReason === 'length'
           const usage = part.totalUsage
           spentThisRound = config.estimateCost(
             usage.inputTokens ?? ctx.count,
@@ -200,12 +252,14 @@ export async function generate(
       if (invalid || !calls.length) {
         task.observe(
           'feedback',
-          invalid
-            ? '工具参数无效，请检查名称、类型与 JSON 转义。长文件请分步修改。'
-            : '请通过工具操作草稿。完成后使用 finish，缺少必要信息时使用 ask_user。',
+          truncated
+            ? '刚才的输出达到长度上限。只写一个短文件或一次小修改，再继续下一步。'
+            : invalid
+              ? '工具参数无效，请检查名称、类型与 JSON 转义。长文件请分步修改。'
+              : '请通过工具操作草稿。完成后使用 finish，缺少必要信息时使用 ask_user。',
         )
-        await step('校正工具调用格式')
-        await guard.track(task, 'invalid', emit)
+        await step(truncated ? '单次输出被截断，尝试拆分代码' : '校正工具调用格式')
+        await guard.track(task, truncated ? 'length' : 'invalid', emit)
         continue
       }
       for (const call of calls) {

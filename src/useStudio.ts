@@ -1,7 +1,7 @@
 import { useState, useRef, useEffect, useEffectEvent } from 'react'
 import type { SkillChoice } from '../shared/skills'
 import { create } from 'zustand'
-import type { Project, ProjectRef, Boot, Files, Draft, Player } from '../shared/model'
+import type { Project, ProjectRef, Boot, Files, Draft, Player, TaskReply } from '../shared/model'
 import { defaultAspectRatio, filesSchema, maxVersionActions, type AspectRatio } from '../shared/model'
 import { endpoint, api, stream } from './http'
 import { compile, type Bundle } from './compiler'
@@ -27,7 +27,14 @@ export const useView = create<View>((set) => ({
   path: 'App.tsx',
   bits: set,
 }))
-type Job = { label: string; steps: string[]; plan: string[]; progress: string; saving?: boolean }
+type Job = {
+  label: string
+  replies: TaskReply[]
+  steps: string[]
+  plan: string[]
+  progress: string
+  saving?: boolean
+}
 const message = (e: unknown) => (e instanceof Error ? e.message : '服务异常，请重试')
 const projectInURL = () => new URLSearchParams(location.search).get('project')
 
@@ -280,13 +287,16 @@ export function useStudio() {
     const abort = new AbortController()
     ctrl.current = abort
     const { signal } = abort
+    const paused = reply !== undefined ? project.paused : undefined
+    const replies = [...(paused?.replies ?? [])]
+    if (reply) replies.push({ question: paused?.reason === 'ask' ? paused.message : '', answer: reply })
     const steps: string[] = []
     let plan: string[] = []
     const step = (text: string) => {
       steps.push(text)
-      setJob({ label, plan, steps: [...steps], progress: '' })
+      setJob({ label, replies, plan, steps: [...steps], progress: '' })
     }
-    const progress = (text: string) => setJob({ label, plan, steps: [...steps], progress: text })
+    const progress = (text: string) => setJob({ label, replies, plan, steps: [...steps], progress: text })
     setError('')
     progress('正在准备…')
     bits({ modal: null })
@@ -304,16 +314,17 @@ export function useStudio() {
         next = { mode: 'manual', summary: '手动编辑已保存，预览已更新。', files: manual }
         step('检查源码修改')
       } else {
-        if (reply) setProject({ ...project, paused: undefined })
+        if (paused) setProject({ ...project, paused: undefined })
         const result = await stream(
           project.id,
           {
-            prompt: reply ?? label,
+            prompt: paused ? reply || '继续' : label,
             revision: project.revision,
             aspectRatio: project.aspectRatio,
             local: false,
             skills: skills.length ? skills.map(({ id, revision }) => ({ id, revision })) : undefined,
-            resume: reply ? project.paused?.id : undefined,
+            resume: paused?.id,
+            hasReply: paused ? !!reply : undefined,
           },
           signal,
           (e) => {
@@ -357,7 +368,7 @@ export function useStudio() {
       }
       signal.throwIfAborted()
       steps.push('预检通过，保存版本')
-      setJob({ label, plan, steps: [...steps], progress: '正在保存…', saving: true })
+      setJob({ label, replies, plan, steps: [...steps], progress: '正在保存…', saving: true })
       const saved = await api<Project>(endpoint(project.id) + '/save', {
         ...next,
         actions: savedActions(steps),
@@ -373,7 +384,7 @@ export function useStudio() {
       bits({ tab: 'preview', path: 'App.tsx', chat: false })
     } catch (e) {
       if (!manual && !restore) {
-        setPrompt(label)
+        setPrompt(reply || label)
         setSelectedSkills(skills)
       }
       if (signal.aborted) setToast('已停止，之前的版本仍可使用')
@@ -413,7 +424,7 @@ export function useStudio() {
       if (p.paused.reason === 'ask' && !prompt.trim()) return
       setPrompt('')
       bits({ chat: true })
-      void run(p, p.paused.request, { reply: prompt.trim() || '继续' })
+      void run(p, p.paused.request, { reply: prompt.trim() })
     } else void generate()
   }
   function restore(rev: number) {

@@ -19,6 +19,7 @@ import {
   generateSchema,
   template,
   title,
+  type EventData,
   type ProjectRef,
 } from '../shared/model'
 
@@ -216,8 +217,9 @@ export function api(db: Storage, transport?: typeof fetch) {
     const key = c.get('owner')
     if (input.skills?.length && (input.resume || input.local || !enabled))
       throw new ClientError('请在新建的模型任务中选择 Skill。')
+    const hasReply = input.hasReply === true || input.prompt !== '继续'
     const library =
-      (!input.resume || input.prompt !== '继续') && !input.local && enabled
+      (!input.resume || hasReply) && !input.local && enabled
         ? await db.skills.forTask((await db.games.player(key)).id, input.skills ?? [])
         : undefined
     if (running.has(key)) throw new ClientError('已有任务正在运行，请稍后再试。', 429)
@@ -231,9 +233,8 @@ export function api(db: Storage, transport?: typeof fetch) {
     const task = entry?.task ?? new AgentTask(p, input.prompt, library)
     if (entry) {
       task.base.aspectRatio = p.aspectRatio
-      task.strategy = ''
-      if (entry.info.reason === 'ask' || input.prompt !== '继续')
-        task.answer(entry.info.message, input.prompt, library)
+      if (entry.info.reason === 'ask' || hasReply)
+        task.answer(entry.info.reason === 'ask' ? entry.info.message : '', input.prompt, library)
       task.check = 'unchecked'
     } else sessions.discard(scope)
     running.set(key, p.id)
@@ -243,7 +244,12 @@ export function api(db: Storage, transport?: typeof fetch) {
       stream.onAbort(() => ctrl.abort())
       const signal = AbortSignal.any([c.req.raw.signal, ctrl.signal])
       const pulse = setInterval(() => void stream.write(': ping\n\n').catch(() => ctrl.abort()), 10000)
-      const send = async (msg: unknown) => {
+      const recentSteps: string[] = []
+      const send = async (msg: EventData) => {
+        if (msg.type === 'step') {
+          recentSteps.push(msg.text)
+          if (recentSteps.length > config.stallThreshold * 2) recentSteps.shift()
+        }
         await stream.writeSSE({ data: JSON.stringify(msg) })
       }
       try {
@@ -252,10 +258,11 @@ export function api(db: Storage, transport?: typeof fetch) {
           check: sessions.checker(scope, send),
         })
         signal.throwIfAborted()
-        await send({ type: 'result', draft })
+        await send({ type: 'result', draft: { ...draft, replies: task.replies } })
       } catch (e) {
         if (signal.aborted) return
-        if (e instanceof Pause) await send({ type: 'paused', paused: sessions.pause(scope, task, e) })
+        if (e instanceof Pause)
+          await send({ type: 'paused', paused: sessions.pause(scope, task, e, recentSteps) })
         else
           await send({
             type: 'error',
