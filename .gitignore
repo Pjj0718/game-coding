@@ -1,0 +1,15 @@
+node_modules/
+.env
+.env.*
+!.env.example
+.forma/
+dist/
+public/preview-runtime.js
+test-results/
+*.log
+*.tsbuildinfo
+.DS_Store
+*.zip
+*.tar.gz
+*.pem
+*.key

@@ -1,0 +1,57 @@
+name: game-coding
+
+x-log: &logs
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
+services:
+  app:
+    image: game-coding:${GAME_TAG:-demo}
+    build:
+      context: ..
+    # A fixed name also prevents accidentally scaling a single PGlite directory.
+    container_name: game-coding-app
+    init: true
+    restart: unless-stopped
+    stop_grace_period: 45s
+    env_file: /srv/game-coding/app.env
+    environment:
+      HOST: "0.0.0.0"
+      PORT: "9000"
+      FORMA_DATA: /data/pg
+      DATABASE_URL: ""
+      COOKIE_SECURE: "1"
+    volumes:
+      - /srv/game-coding/data:/data:Z
+    healthcheck:
+      # /api/boot would insert an anonymous player on every new check.
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:9000/',{signal:AbortSignal.timeout(4000)}).then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 30s
+      timeout: 6s
+      start_period: 30s
+      retries: 3
+    logging: *logs
+
+  proxy:
+    image: nginx:stable
+    restart: unless-stopped
+    depends_on:
+      app:
+        condition: service_healthy
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./nginx.conf:/etc/nginx/conf.d/default.conf:ro,z
+      - /srv/game-coding/acme:/var/www/acme:ro,z
+      - /srv/game-coding/letsencrypt:/etc/letsencrypt:ro,z
+    logging: *logs
+
+  certbot:
+    image: certbot/certbot:latest
+    profiles: [tools]
+    volumes:
+      - /srv/game-coding/acme:/var/www/acme:z
+      - /srv/game-coding/letsencrypt:/etc/letsencrypt:z

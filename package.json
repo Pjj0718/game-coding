@@ -1,0 +1,54 @@
+{
+  "name": "game-coding",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "engines": {
+    "node": ">=20.19.0"
+  },
+  "scripts": {
+    "dev": "tsx scripts/dev.ts",
+    "format": "prettier --write src server shared scripts tests runtime examples vite.config.ts",
+    "build": "npm run check && tsx scripts/runtime.ts && vite build",
+    "package:deploy": "node scripts/package-deploy.mjs",
+    "check": "tsc --noEmit",
+    "start": "tsx server/main.ts",
+    "test": "tsx --test tests/model.test.ts tests/storage.test.ts tests/games.test.ts tests/skills.test.ts",
+    "e2e:skills": "tsx tests/skills-browser.ts",
+    "e2e:games": "tsx tests/games-browser.ts",
+    "e2e:swipe": "tsx tests/swipe-browser.ts",
+    "e2e": "tsx tests/browser.ts",
+    "e2e:agent": "tsx tests/agent-browser.ts"
+  },
+  "dependencies": {
+    "@ai-sdk/openai-compatible": "^2.0.96",
+    "@electric-sql/pglite": "^0.3.14",
+    "@hono/node-server": "^1.19.5",
+    "@huggingface/tokenizers": "0.2.0",
+    "ai": "^6.0.349",
+    "drizzle-orm": "^0.45.0",
+    "esbuild": "^0.27.1",
+    "esbuild-wasm": "^0.27.1",
+    "fflate": "^0.8.2",
+    "hono": "^4.11.1",
+    "lucide-react": "^0.562.0",
+    "monaco-editor": "^0.55.1",
+    "pg": "^8.16.3",
+    "react": "^19.2.3",
+    "react-dom": "^19.2.3",
+    "tsx": "^4.21.0",
+    "zod": "^4.3.0",
+    "zustand": "^5.0.9"
+  },
+  "devDependencies": {
+    "@types/node": "^22",
+    "@types/pg": "^8",
+    "@types/react": "^19",
+    "@types/react-dom": "^19",
+    "@vitejs/plugin-react": "^5.1.2",
+    "playwright-core": "^1.57.0",
+    "prettier": "^3.10.3",
+    "typescript": "~5.9.3",
+    "vite": "^7.3.0"
+  }
+}

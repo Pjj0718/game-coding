@@ -1,0 +1,12 @@
+node_modules
+.git
+.forma
+.env*
+test-results
+dist
+*.log
+*.zip
+*.tar.gz
+public/preview-runtime.js
+.codex
+.agents

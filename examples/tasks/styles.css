@@ -1,0 +1,107 @@
+main {
+  --accent: #6856db;
+  --bg: #f6f5fd;
+  --card: white;
+  --ink: #26233f;
+  min-height: 100vh;
+  background: var(--bg);
+  padding: 7% 5%;
+  color: var(--ink);
+}
+.night {
+  --bg: #1b1a28;
+  --card: #292835;
+  --ink: #efeaff;
+}
+article {
+  max-width: 580px;
+  padding: 6%;
+  margin: auto;
+  background: var(--card);
+  border-radius: 22px;
+  box-shadow: 0 10px 55px #3221600c;
+}
+h1 {
+  font-size: 32px;
+  margin: 10px 0;
+}
+time,
+button:hover {
+  color: var(--accent);
+}
+form,
+div,
+label,
+button,
+nav {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+input,
+button {
+  background: none;
+  border: none;
+  color: inherit;
+}
+label {
+  font-size: 12px;
+  opacity: 0.75;
+}
+progress {
+  accent-color: var(--accent);
+  flex: 1;
+  height: 10px;
+}
+form {
+  padding: 9px 10px 9px 17px;
+  margin: 25px 0;
+  border: 1px solid #93919765;
+  border-radius: 12px;
+}
+input {
+  flex: 1;
+  min-width: 0;
+  outline: none;
+  font-size: 15px;
+}
+button {
+  padding: 8px;
+  border-radius: 9px;
+  gap: 3px;
+}
+.active,
+.plus {
+  background: var(--accent);
+  color: white !important;
+}
+nav {
+  font-size: 13px;
+  gap: 3px;
+  margin-bottom: 16px;
+}
+div {
+  border-top: 1px solid #93919736;
+  padding: 9px 0;
+  gap: 4px;
+}
+div button {
+  font-size: 12px;
+  opacity: 0.66;
+}
+div span {
+  flex: 1;
+  word-break: break-all;
+}
+.done {
+  text-decoration: line-through;
+  opacity: 0.4;
+}
+@media (max-width: 430px) {
+  button {
+    padding: 6px;
+  }
+  nav button {
+    font-size: 12px;
+  }
+}

@@ -1,0 +1,254 @@
+import { reply, finish, write, code, type ScriptCall } from './fixture'
+import { AgentTask, tokens, inputTokens } from '../server/agent-context'
+import { Pause, tools } from '../server/agent-tools'
+import { config } from '../server/model-config'
+import type { AgentUpdate } from '../shared/model'
+import { test } from 'node:test'
+import assert from 'node:assert/strict'
+import { generate, applyChanges } from '../server/agent'
+import { generateSchema, type Project } from '../shared/model'
+const p: Project = {
+  revision: 0,
+  files: {},
+  name: 'demo',
+  id: 'local',
+  updated: '',
+  versions: [],
+  aspectRatio: '16:9',
+}
+test('requires a prompt, validates tool outputs, preserves unchanged files', () => {
+  assert(!generateSchema.safeParse({ prompt: ' ', revision: 0 }).success)
+  const base = { 'App.tsx': 'hello', 'other.ts': 'keep' }
+  assert.throws(() =>
+    applyChanges(base, {
+      title: 'a',
+      summary: 'b',
+      edits: [{ path: 'App.tsx', before: 'notFound', after: 'after' }],
+    }),
+  )
+  assert.equal(
+    applyChanges(base, {
+      title: 'a',
+      summary: 'b',
+      edits: [{ path: 'App.tsx', before: 'hello', after: 'changed' }],
+    }).files['other.ts'],
+    'keep',
+  )
+})
+test('DeepSeek config, streaming tool, no credentials in prompts', async () => {
+  let step = 0
+  const transport: typeof fetch = async (url, options) => {
+    assert.equal(String(url), 'https://api.deepseek.com/chat/completions')
+    const body = JSON.parse(String(options?.body))
+    assert.equal(body.max_tokens, 8192)
+    assert.equal(body.model, 'deepseek-flash')
+    assert.equal(body.temperature, 0.2)
+    assert.equal(body.stream, true)
+    assert.deepEqual(body.thinking, { type: 'disabled' })
+    assert(!JSON.stringify(body).includes('DEEPSEEK_API_KEY'))
+    assert.deepEqual(
+      body.tools.map((t: { function: { name: string } }) => t.function.name),
+      Object.keys(tools),
+    )
+    assert(inputTokens(body.messages[0].content, body.messages[1].content, body.tools) <= 20_000)
+    return step++ ? reply(finish) : reply(write)
+  }
+  const r = await generate(
+    p,
+    { revision: 0, prompt: '清单', local: false },
+    new AbortController().signal,
+    async () => {},
+    transport,
+    {
+      check: async (kind, files) => {
+        assert.equal(kind, 'preview')
+        assert.equal(files['App.tsx'], code)
+        return undefined
+      },
+    },
+  )
+  assert.equal(r.title, '清单')
+})
+
+const input = { revision: 0, prompt: '添加列表', local: false }
+const controller = () => new AbortController()
+const noop = async () => {}
+const ok = async () => undefined
+
+test('input threshold is inclusive, hard ceiling is enforced, original code survives compression', () => {
+  assert.equal(tokens('Hello world'), 2)
+  assert.equal(tokens('123456'), 2)
+  const make = () => new AgentTask({ ...p, files: { 'App.tsx': '123,'.repeat(5300) } }, input.prompt)
+  const t = make()
+  const baseline = t.prepare(0)
+  assert.equal(t.prepare(17_999 - baseline.count).compacted, false)
+  const result = t.prepare(18_000 - baseline.count)
+  assert.equal(result.before, 18_000)
+  assert(result.compacted)
+  assert.equal(JSON.parse(result.prompt).request, input.prompt)
+  assert.equal(JSON.parse(result.prompt).project.aspectRatio, '16:9')
+  assert.deepEqual(JSON.parse(result.prompt).project.files, {})
+  assert.equal(t.files['App.tsx'].length, 21200)
+  assert.equal(t.prepare(0).compacted, false)
+  assert.throws(() => make().prepare(20_000), /超过输入预算/)
+  assert.equal(config.metadata().maxInputTokens, 20_000)
+  assert.equal(config.metadata().compactAt, 18_000)
+})
+
+test('large source is paged, read back exactly and compressed repeatedly, all outgoing bodies fit', async () => {
+  const app = 'export default function App(){return null}'
+  const source = '/*中文🧩/let x=123; \n'.repeat(2700)
+  const project = { ...p, files: { 'App.tsx': app, 'extra.ts': source } }
+  const trace: AgentUpdate[] = []
+  let merged = '',
+    round = 0,
+    maxCount = 0
+  const transport: typeof fetch = async (_url, init) => {
+    const { messages, tools } = JSON.parse(String(init?.body))
+    const prompt = messages[1].content
+    const count = inputTokens(messages[0].content, prompt, tools)
+    maxCount = Math.max(maxCount, count)
+    assert(count <= 20_000)
+    const ctx = JSON.parse(prompt)
+    assert.equal(ctx.request, input.prompt)
+    assert(ctx.compacted)
+    assert.equal(ctx.project.files['extra.ts'], undefined)
+    if (round++ === 0)
+      return reply(
+        ['update_plan', { steps: ['检查数据', '设置标题'] }],
+        ['read_file', { path: 'extra.ts' }],
+      )
+    assert.equal(ctx.plan[1], '设置标题')
+    const last = ctx.observations.at(-1)
+    assert(tokens(JSON.stringify(last.result)) <= 4000)
+    if (last.tool === 'read_file') {
+      assert.equal(last.result.offset, merged.length)
+      merged += last.result.content
+      if (last.result.nextOffset !== null)
+        return reply(['read_file', { path: 'extra.ts', offset: last.result.nextOffset }])
+      return reply(['search_code', { query: 'return null' }])
+    }
+    if (last.tool === 'search_code') {
+      assert.equal(last.result.matches[0].path, 'App.tsx')
+      return reply([
+        'edit_file',
+        { path: 'App.tsx', before: 'return null', after: 'return <div>列表</div>' },
+      ])
+    }
+    assert.equal(ctx.changes['App.tsx'], '修改')
+    assert.match(ctx.project.files['App.tsx'], /列表/)
+    return reply(finish)
+  }
+  const result = await generate(
+    project,
+    input,
+    controller().signal,
+    async (e) => {
+      trace.push(e)
+    },
+    transport,
+    { check: ok },
+  )
+  assert(round > 6)
+  assert(maxCount <= 20_000)
+  assert.equal(merged, source)
+  assert.equal(result.files['extra.ts'], source)
+  assert.equal(project.files['App.tsx'], app)
+  assert.match(result.files['App.tsx'], /列表/)
+  assert(trace.filter((e) => e.type === 'step' && e.text.includes('自动压缩')).length >= 2)
+})
+
+test('106 model rounds with 100 different reads and edits, finish verifies only current files', async () => {
+  const entry = code + '\n//' + '123,'.repeat(100)
+  const sequence: ScriptCall[][] = [
+    [
+      ['write_file', { path: 'App.tsx', content: entry }],
+      ['write_file', { path: 'discard.ts', content: 'remove me' }],
+    ],
+    [['list_files', {}]],
+    [['delete_file', { path: 'discard.ts' }]],
+    [['run_preview', {}]],
+    ...Array.from({ length: 100 }, (_, i): ScriptCall[] => [
+      ['read_file', { path: 'App.tsx', offset: i, length: 4 }],
+    ]),
+    [['edit_file', { path: 'App.tsx', before: '测试', after: '新项目' }]],
+    [finish],
+  ]
+  const checked: string[] = []
+  const result = await generate(
+    p,
+    input,
+    controller().signal,
+    noop,
+    async () => reply(...sequence.shift()!),
+    {
+      budgetCny: Number.POSITIVE_INFINITY,
+      check: async (kind, files) => {
+        assert.equal(kind, 'preview')
+        checked.push(files['App.tsx'])
+        return undefined
+      },
+    },
+  )
+  assert.equal(sequence.length, 0)
+  assert.equal(checked.length, 2)
+  assert.equal(checked[1], result.files['App.tsx'])
+  assert.match(checked[1], /新项目/)
+  assert.deepEqual(Object.keys(result.files), ['App.tsx'])
+})
+
+test('stalls replan, then pause. An invalid path cannot change the project or pass finish', async () => {
+  let calls = 0
+  const trace: AgentUpdate[] = []
+  const draft = new AgentTask(p, input.prompt)
+  await assert.rejects(
+    generate(
+      p,
+      input,
+      controller().signal,
+      async (e) => {
+        trace.push(e)
+      },
+      async () => {
+        calls++
+        return reply(['write_file', { path: '../App.tsx', content: 'bad' }], finish)
+      },
+      { task: draft, check: ok },
+    ),
+    (e) => e instanceof Pause && e.reason === 'stalled',
+  )
+  assert.equal(calls, 6)
+  assert(trace.some((e) => e.type === 'step' && e.text.includes('调整方案')))
+  assert.deepEqual(draft.files, {})
+})
+
+test('time, cancellation and configurable CNY budget stop before the next request', async () => {
+  let calls = 0
+  const transport: typeof fetch = async () => {
+    calls++
+    return reply(write)
+  }
+  await assert.rejects(
+    generate(p, input, controller().signal, noop, transport, { budgetCny: 0.001 }),
+    (e) => e instanceof Pause && e.reason === 'budget',
+  )
+  await assert.rejects(
+    generate(p, input, controller().signal, noop, transport, { taskMs: 0 }),
+    (e) => e instanceof Pause && e.reason === 'time',
+  )
+  assert.equal(calls, 0)
+  const abort = controller()
+  await assert.rejects(
+    generate(
+      p,
+      input,
+      abort.signal,
+      async (e) => {
+        if (e.type === 'step' && e.text.includes('创建')) abort.abort()
+      },
+      transport,
+    ),
+    { name: 'AbortError' },
+  )
+  assert.equal(calls, 1)
+})

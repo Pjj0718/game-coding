@@ -1,0 +1,140 @@
+import bridge from '../runtime/bridge.js?raw'
+import swipes from '../runtime/swipe.js?raw'
+import type { Gesture } from '../runtime/swipe'
+import { dataSchema, gameSizes, type AspectRatio } from '../shared/model'
+import type { Bundle } from './compiler'
+import { api, endpoint } from './http'
+
+const frameShell = `<!doctype html><html lang="zh-CN"><meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none';script-src 'unsafe-inline';style-src 'unsafe-inline';connect-src 'none';img-src data: blob:;font-src data:;base-uri 'none';form-action 'none';object-src 'none';frame-src 'none'">
+<meta name="viewport" content="width=device-width, initial-scale=1"><style>*{box-sizing:border-box}body{margin:0;color:#242733;font:14px system-ui,'Microsoft YaHei',sans-serif}button,input,select,textarea{font:inherit}button{cursor:pointer}svg{flex-shrink:0}::-webkit-scrollbar{width:6px;height:6px}::-webkit-scrollbar-thumb{background:#82959948;border-radius:10px}</style>
+<style>html[data-feed],html[data-feed] body{touch-action:none;user-select:none;overscroll-behavior:none}</style>
+<body><div id="root"></div><script type="module">${swipes}
+${bridge}</script></body></html>`
+
+export type ReadSave = (collection: string) => Promise<unknown[]>
+type Options = {
+  trial?: boolean
+  cover?: (svg?: string) => void
+  readSave?: ReadSave
+  ready: () => void
+  error: (s: string) => void
+  onData?: () => void
+  game?: {
+    revision: number
+    saved: (collection: string, rows: unknown[]) => void
+    gesture: Gesture
+    active: () => boolean
+    connect: (focus: (v: boolean) => void) => void
+  }
+}
+export function mount(frame: HTMLIFrameElement, bundle: Bundle, id: string, opts: Options) {
+  const channel = new MessageChannel()
+  const port = channel.port1
+  let active = true,
+    started = false,
+    ready = false,
+    calls = 0
+  const timer = setTimeout(
+    () => opts.error('启动超时，请检查页面渲染或数据加载。'),
+    opts.cover ? 3500 : 12000,
+  )
+  const reset = setInterval(() => {
+    calls = 0
+  }, 10000)
+  port.onmessage = async ({ data: msg }) => {
+    if (!active || !msg) return
+    if (msg.type === 'listening') {
+      port.postMessage({ type: 'mount', playing: !!opts.game, cover: !!opts.cover, ...bundle })
+      opts.game?.connect((value) => port.postMessage({ type: 'focus-mode', value }))
+    }
+    if (msg.type === 'gesture' && opts.game?.active()) opts.game.gesture(msg.action, msg.amount)
+    if (msg.type === 'cover' && opts.cover) {
+      opts.cover(typeof msg.svg === 'string' && msg.svg.length < 1500000 ? msg.svg : undefined)
+      return
+    }
+    if (msg.type === 'ready') {
+      clearTimeout(timer)
+      ready = true
+      opts.ready()
+    }
+    if (msg.type === 'error') {
+      clearTimeout(timer)
+      opts.error(String(msg.error).slice(0, 1000))
+    }
+    if (msg.type === 'db') {
+      try {
+        if (++calls > 60) throw Error('数据请求过于频繁')
+        const payload = dataSchema.parse(msg.payload)
+        if (opts.game && !opts.game.active() && payload.op !== 'list') throw Error('游戏尚未切换完成')
+        // 推荐流仅可读取当前玩家的存档。作品库封面不接入数据，取图操作永不写入。
+        if (opts.cover) {
+          const rows = payload.op === 'list' && opts.readSave ? await opts.readSave(payload.collection) : []
+          if (active) port.postMessage({ type: 'db-result', id: msg.id, rows })
+          return
+        }
+        if (opts.trial && payload.op !== 'list')
+          throw Error('应用应在用户操作后写入数据，不能在启动时写入。')
+        const rows = opts.game
+          ? payload.op === 'list' && !ready && opts.readSave
+            ? await opts.readSave(payload.collection)
+            : await api<unknown[]>('/api/games/' + id + '/data', {
+                revision: opts.game.revision,
+                request: payload,
+              })
+          : await api<unknown[]>(endpoint(id) + '/data', payload)
+        // 保存返回时玩家可能已划走，仍需让这一款游戏的旧首帧失效。
+        if (opts.game && payload.op !== 'list') opts.game.saved(payload.collection, rows)
+        if (!active) return
+        port.postMessage({ type: 'db-result', id: msg.id, rows })
+        if (payload.op !== 'list') opts.onData?.()
+      } catch (e) {
+        if (active && opts.cover) {
+          opts.error('无法读取首帧数据')
+          return
+        }
+        if (active)
+          port.postMessage({ type: 'db-result', id: msg.id, error: (e as Error).message.slice(0, 300) })
+      }
+    }
+  }
+  frame.setAttribute('sandbox', opts.game || opts.cover ? 'allow-scripts' : 'allow-scripts allow-forms')
+  frame.referrerPolicy = 'no-referrer'
+  frame.onload = () => {
+    if (started) {
+      opts.error('预览中禁止跳转到外部页面')
+      return
+    }
+    started = true
+    frame.contentWindow?.postMessage('forma-init', '*', [channel.port2])
+  }
+  frame.srcdoc = frameShell
+  return () => {
+    active = false
+    clearTimeout(timer)
+    clearInterval(reset)
+    frame.onload = null
+    port.close()
+  }
+}
+
+export function probe(bundle: Bundle, id: string, signal: AbortSignal, ratio: AspectRatio | null) {
+  return new Promise<void>((resolve, reject) => {
+    signal.throwIfAborted()
+    const frame = document.createElement('iframe')
+    frame.title = '预检'
+    const { width, height } = ratio ? gameSizes[ratio] : { width: 960, height: 700 }
+    frame.style.cssText = `position:fixed;inset:0 auto auto -3600px;border:0;width:${width}px;height:${height}px;pointer-events:none;opacity:0`
+    const done = (message?: string) => {
+      signal.removeEventListener('abort', stop)
+      dispose()
+      frame.remove()
+      if (message) reject(new Error(message))
+      else resolve()
+    }
+    const stop = () => done('已取消')
+    const dispose = mount(frame, bundle, id, { trial: true, ready: () => done(), error: done })
+    signal.addEventListener('abort', stop, { once: true })
+    document.body.append(frame)
+  })
+}
